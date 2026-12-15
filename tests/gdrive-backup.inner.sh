@@ -21,7 +21,8 @@ SCRIPT=/root/vps-init-helper/scripts/gdrive-backup.sh
 CONF=/root/vps-init-helper/gdrive-backup.conf
 DRIVE=/srv/drive/vps
 rclone config create fake local >/dev/null
-printf 'passphrase-uji' > /root/vps-init-helper/backup-passphrase && chmod 600 /root/vps-init-helper/backup-passphrase
+TEST_PASSPHRASE="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+printf '%s' "$TEST_PASSPHRASE" > /root/vps-init-helper/backup-passphrase && chmod 600 /root/vps-init-helper/backup-passphrase
 
 write_conf() {
   cat > "$CONF" <<CONF
@@ -30,14 +31,14 @@ BACKUP_POSTGRES=yes
 EXTRA_PATHS=/srv/app/\*/.env
 ASSETS_ENABLED=yes
 MINIO_ENDPOINT=http://$MINIO_HOST:9000
-MINIO_ACCESS_KEY=testkey
-MINIO_SECRET_KEY=testsecret123
+MINIO_ACCESS_KEY=$TEST_MINIO_USER
+MINIO_SECRET_KEY=$TEST_MINIO_SECRET
 MINIO_BUCKETS=kbp-assets
 $1
 CONF
   chmod 600 "$CONF"
 }
-decrypt() { gpg --batch -q --pinentry-mode loopback --passphrase passphrase-uji -d "$1" | tar -xzf - -C "$2"; }
+decrypt() { gpg --batch -q --pinentry-mode loopback --passphrase "$TEST_PASSPHRASE" -d "$1" | tar -xzf - -C "$2"; }
 
 echo "== 1. Backup harian"
 write_conf ""
@@ -86,13 +87,13 @@ check "workdir sementara dibersihkan" test -z "$(find /tmp -maxdepth 1 -name 'tm
 echo "== 5. Kompatibel dengan restore.sh"
 runuser -u postgres -- psql -qc "DROP DATABASE appdb;"
 LATEST="$(ls -t $DRIVE/daily/vps-backup-*.tar.gz.gpg | head -n1)"
-printf 'passphrase-uji\n' | /root/restore.sh "$LATEST" > /tmp/restore.log 2>&1
+printf '%s\n' "$TEST_PASSPHRASE" | /root/restore.sh "$LATEST" > /tmp/restore.log 2>&1
 check "restore.sh sukses" test $? -eq 0
 check "data PostgreSQL kembali" test "$(runuser -u postgres -- psql -Atd appdb -c 'select v from t')" = "baris-uji-123"
 
 echo "== 6. Sinkron aset MinIO"
 export RCLONE_CONFIG_SRC_TYPE=s3 RCLONE_CONFIG_SRC_PROVIDER=Minio RCLONE_CONFIG_SRC_ENDPOINT="http://$MINIO_HOST:9000" \
-  RCLONE_CONFIG_SRC_ACCESS_KEY_ID=testkey RCLONE_CONFIG_SRC_SECRET_ACCESS_KEY=testsecret123
+  RCLONE_CONFIG_SRC_ACCESS_KEY_ID="$TEST_MINIO_USER" RCLONE_CONFIG_SRC_SECRET_ACCESS_KEY="$TEST_MINIO_SECRET"
 rclone mkdir src:kbp-assets && echo gambar1 > /tmp/a.jpg && echo gambar2 > /tmp/b.jpg
 rclone copy /tmp/a.jpg src:kbp-assets/img/ && rclone copy /tmp/b.jpg src:kbp-assets/img/
 "$SCRIPT" assets > /tmp/assets1.log 2>&1
@@ -102,7 +103,7 @@ rclone deletefile src:kbp-assets/img/b.jpg; sleep 1
 "$SCRIPT" assets > /tmp/assets2.log 2>&1
 check "file terhapus di MinIO hilang dari current/" test ! -e $DRIVE/assets/current/kbp-assets/img/b.jpg
 check "file terhapus disimpan di deleted/" test -n "$(find $DRIVE/assets/deleted -name b.jpg)"
-check "secret MinIO tidak tertulis di rclone.conf" bash -c '! grep -q testsecret123 /root/.config/rclone/rclone.conf'
+check "secret MinIO tidak tertulis di rclone.conf" bash -c "! grep -qF '$TEST_MINIO_SECRET' /root/.config/rclone/rclone.conf"
 
 echo "== 7. Wizard setup (input dari stdin)"
 rm -f "$CONF"
