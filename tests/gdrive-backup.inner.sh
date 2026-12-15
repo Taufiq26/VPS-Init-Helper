@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Dijalankan di dalam container oleh gdrive-backup.test.sh.
+set -uo pipefail
+
+PASS=0; FAILED=0
+ok()  { echo "  PASS: $1"; PASS=$((PASS + 1)); }
+bad() { echo "  FAIL: $1"; FAILED=$((FAILED + 1)); }
+check() { local name="$1"; shift; if "$@"; then ok "$name"; else bad "$name"; fi; }
+
+echo "== Persiapan container"
+apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+  postgresql rclone gnupg curl util-linux cron sudo >/dev/null || { echo "apt gagal"; exit 1; }
+service postgresql start >/dev/null
+runuser -u postgres -- psql -qc "CREATE DATABASE appdb;"
+runuser -u postgres -- psql -qd appdb -c "CREATE TABLE t(v text); INSERT INTO t VALUES ('baris-uji-123');"
+mkdir -p /srv/app/a /srv/app/b && echo "SECRET=a" > /srv/app/a/.env && echo "SECRET=b" > /srv/app/b/.env
+
+install -D -m 700 /repo/scripts/gdrive-backup.sh /root/vps-init-helper/scripts/gdrive-backup.sh
+install -m 700 /repo/scripts/restore.sh /root/restore.sh
+SCRIPT=/root/vps-init-helper/scripts/gdrive-backup.sh
+CONF=/root/vps-init-helper/gdrive-backup.conf
+DRIVE=/srv/drive/vps
+rclone config create fake local >/dev/null
+printf 'passphrase-uji' > /root/vps-init-helper/backup-passphrase && chmod 600 /root/vps-init-helper/backup-passphrase
+
+write_conf() {
+  cat > "$CONF" <<CONF
+RCLONE_REMOTE=fake:$DRIVE
+BACKUP_POSTGRES=yes
+EXTRA_PATHS=/srv/app/\*/.env
+ASSETS_ENABLED=yes
+MINIO_ENDPOINT=http://$MINIO_HOST:9000
+MINIO_ACCESS_KEY=testkey
+MINIO_SECRET_KEY=testsecret123
+MINIO_BUCKETS=kbp-assets
+$1
+CONF
+  chmod 600 "$CONF"
+}
+decrypt() { gpg --batch -q --pinentry-mode loopback --passphrase passphrase-uji -d "$1" | tar -xzf - -C "$2"; }
+
+echo "== 1. Backup harian"
+write_conf ""
+VIH_TODAY_DOW=3 VIH_TODAY_DOM=15 "$SCRIPT" run > /tmp/run1.log 2>&1
+check "run sukses" test $? -eq 0
+ARCH="$(ls $DRIVE/daily/vps-backup-*.tar.gz.gpg 2>/dev/null | head -n1)"
+check "archive ada di daily/" test -n "$ARCH"
+check "tidak ada weekly/monthly di hari biasa" test ! -e $DRIVE/weekly -a ! -e $DRIVE/monthly
+mkdir -p /tmp/x1 && decrypt "$ARCH" /tmp/x1
+check "dump PostgreSQL berisi data" grep -q "baris-uji-123" /tmp/x1/postgres-all-databases.sql
+check "glob EXTRA_PATHS ikut (.env a & b)" test -f /tmp/x1/extra-files/srv/app/a/.env -a -f /tmp/x1/extra-files/srv/app/b/.env
+
+echo "== 2. Salinan mingguan & bulanan + pruning"
+touch -d '10 days ago' "$DRIVE/daily/vps-backup-lama-20200101-000000.tar.gz.gpg"
+touch -d '10 days ago' "$DRIVE/daily/file-lain-milik-user.txt"
+sleep 1
+VIH_TODAY_DOW=7 VIH_TODAY_DOM=01 "$SCRIPT" run > /tmp/run2.log 2>&1
+check "run sukses" test $? -eq 0
+check "salinan weekly ada" test -n "$(ls $DRIVE/weekly/ 2>/dev/null)"
+check "salinan monthly ada" test -n "$(ls $DRIVE/monthly/ 2>/dev/null)"
+check "archive lama (>7 hari) dihapus" test ! -e "$DRIVE/daily/vps-backup-lama-20200101-000000.tar.gz.gpg"
+check "file lain milik user TIDAK dihapus" test -e "$DRIVE/daily/file-lain-milik-user.txt"
+check "backup terbaru tetap ada (2 archive)" test "$(ls $DRIVE/daily/vps-backup-*.tar.gz.gpg | wc -l)" -eq 2
+
+echo "== 3. Retensi lokal"
+sleep 1; VIH_TODAY_DOW=3 VIH_TODAY_DOM=15 "$SCRIPT" run > /tmp/run3.log 2>&1
+check "lokal hanya simpan 2 terbaru" test "$(ls /root/vps-init-helper/backups/gdrive/ | wc -l)" -eq 2
+
+echo "== 4. Kegagalan harus terdeteksi"
+before="$(ls $DRIVE/daily | wc -l)"
+write_conf "PG_BIN_DIR=/tidak/ada"
+"$SCRIPT" run > /tmp/run4.log 2>&1; code=$?
+check "exit code non-zero saat dump gagal" test "$code" -ne 0
+check "pesan GAGAL tertulis di log" grep -q "GAGAL" /tmp/run4.log
+check "tidak ada upload saat gagal" test "$(ls $DRIVE/daily | wc -l)" -eq "$before"
+write_conf ""; chmod 644 "$CONF"
+"$SCRIPT" run > /tmp/run5.log 2>&1; code=$?
+check "menolak config yang bisa dibaca user lain" test "$code" -ne 0
+printf "TELEGRAM_BOT_TOKEN=x\nTELEGRAM_CHAT_ID=1\n" > /root/vps-init-helper/telegram.conf; chmod 600 /root/vps-init-helper/telegram.conf
+bash -x "$SCRIPT" run > /tmp/run6.log 2>&1
+check "config rusak tetap memicu notifikasi Telegram" grep -q "api.telegram.org" /tmp/run6.log
+rm -f /root/vps-init-helper/telegram.conf
+chmod 600 "$CONF"
+check "workdir sementara dibersihkan" test -z "$(find /tmp -maxdepth 1 -name 'tmp.*' -type d -newer /tmp/run1.log -exec test -e '{}/postgres-all-databases.sql' ';' -print)"
+
+echo "== 5. Kompatibel dengan restore.sh"
+runuser -u postgres -- psql -qc "DROP DATABASE appdb;"
+LATEST="$(ls -t $DRIVE/daily/vps-backup-*.tar.gz.gpg | head -n1)"
+printf 'passphrase-uji\n' | /root/restore.sh "$LATEST" > /tmp/restore.log 2>&1
+check "restore.sh sukses" test $? -eq 0
+check "data PostgreSQL kembali" test "$(runuser -u postgres -- psql -Atd appdb -c 'select v from t')" = "baris-uji-123"
+
+echo "== 6. Sinkron aset MinIO"
+export RCLONE_CONFIG_SRC_TYPE=s3 RCLONE_CONFIG_SRC_PROVIDER=Minio RCLONE_CONFIG_SRC_ENDPOINT="http://$MINIO_HOST:9000" \
+  RCLONE_CONFIG_SRC_ACCESS_KEY_ID=testkey RCLONE_CONFIG_SRC_SECRET_ACCESS_KEY=testsecret123
+rclone mkdir src:kbp-assets && echo gambar1 > /tmp/a.jpg && echo gambar2 > /tmp/b.jpg
+rclone copy /tmp/a.jpg src:kbp-assets/img/ && rclone copy /tmp/b.jpg src:kbp-assets/img/
+"$SCRIPT" assets > /tmp/assets1.log 2>&1
+check "assets sukses" test $? -eq 0
+check "file aset tersalin" test -f $DRIVE/assets/current/kbp-assets/img/a.jpg -a -f $DRIVE/assets/current/kbp-assets/img/b.jpg
+rclone deletefile src:kbp-assets/img/b.jpg; sleep 1
+"$SCRIPT" assets > /tmp/assets2.log 2>&1
+check "file terhapus di MinIO hilang dari current/" test ! -e $DRIVE/assets/current/kbp-assets/img/b.jpg
+check "file terhapus disimpan di deleted/" test -n "$(find $DRIVE/assets/deleted -name b.jpg)"
+check "secret MinIO tidak tertulis di rclone.conf" bash -c '! grep -q testsecret123 /root/.config/rclone/rclone.conf'
+
+echo "== 7. Wizard setup (input dari stdin)"
+rm -f "$CONF"
+mkdir -p /etc/cron.d /etc/logrotate.d
+# remote baru? n | nama | folder | passphrase lama dipakai | PG y | extra | aset n | telegram n | healthcheck | notif sukses n | jam | uji coba y
+printf 'n\nfake\n/srv/drive/wiz\ny\n\nn\nn\n\nn\n03:15\ny\n' | "$SCRIPT" setup > /tmp/setup.log 2>&1
+check "setup sukses" test $? -eq 0
+check "config dibuat chmod 600" test "$(stat -c %a $CONF)" = 600
+check "cron harian 03:15" grep -q '^15 3 \* \* \* root /root/vps-init-helper/scripts/gdrive-backup.sh run' /etc/cron.d/vps-init-helper-gdrive-backup
+check "tidak ada cron aset saat aset nonaktif" bash -c '! grep -q " assets " /etc/cron.d/vps-init-helper-gdrive-backup'
+check "uji coba wizard meng-upload archive" test -n "$(ls /srv/drive/wiz/daily/ 2>/dev/null)"
+check "config bisa dibaca ulang oleh run" "$SCRIPT" status
+
+echo
+echo "Hasil: $PASS lulus, $FAILED gagal"
+if [ "$FAILED" -ne 0 ]; then
+  for f in /tmp/*.log; do echo "--- $f"; tail -n 15 "$f"; done
+  exit 1
+fi

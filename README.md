@@ -39,6 +39,7 @@ Untuk Debian/Ubuntu, `setup.sh` sendirian tetap cukup seperti biasa.
 - logwatch — ringkasan aktivitas log dikirim harian
 - AIDE — file integrity monitoring, alert kalau ada file sistem berubah tanpa sepengetahuanmu
 - Lynis — audit keamanan otomatis (skor hardening index 0-100, standar CIS Benchmark)
+- Auto backup harian ke Google Drive — lihat [bagian di bawah](#auto-backup-ke-google-drive)
 
 ## Cara pakai
 
@@ -72,7 +73,8 @@ di-setup:
 | `lynis-report.txt` | Detail teknis lengkap hasil audit Lynis |
 | `telegram.conf` | Token bot + chat ID (chmod 600) |
 | `scripts/backup.sh` | Dump semua DB terinstall + config nginx + telegram.conf + docker-compose files, dienkripsi AES-256 (GPG) jadi satu archive |
-| `scripts/restore.sh` | Decrypt + restore dari archive `backup.sh` di server baru |
+| `scripts/restore.sh` | Decrypt + restore dari archive `backup.sh` / `gdrive-backup.sh` di server baru |
+| `scripts/gdrive-backup.sh` | Auto backup terjadwal ke Google Drive (kalau diaktifkan) |
 | `scripts/notify-telegram.sh` | Helper pengirim pesan Telegram, dipakai fail2ban/Monit/logwatch/AIDE |
 
 Kenapa hardening (disable password SSH, disable root login) tidak otomatis?
@@ -100,9 +102,72 @@ scripts/
   setup-rocky8.sh      # WAJIB dibawa bareng setup.sh kalau target VPS Rocky Linux 8
   backup.sh            # referensi — identik dengan yang di-embed setup.sh
   restore.sh           # referensi — identik dengan yang di-embed setup.sh
+  gdrive-backup.sh     # auto backup Google Drive — identik dengan yang di-embed setup.sh
+tests/
+  gdrive-backup.test.sh  # integration test di Docker (PostgreSQL + MinIO, tanpa akun Google)
 migration.md            # referensi — identik dengan yang di-generate setup.sh
 README.md              # dokumen ini
 ```
+
+## Auto backup ke Google Drive
+
+`backup.sh` dijalankan manual dan hasilnya disimpan di server itu sendiri, jadi
+ikut hilang kalau server rusak. `gdrive-backup.sh` menjalankan backup yang sama
+secara otomatis setiap hari dan mengirimnya ke Google Drive lewat
+[rclone](https://rclone.org/drive/).
+
+| Data | Jadwal | Disimpan di Google Drive |
+|---|---|---|
+| Dump database (PostgreSQL/MySQL/MongoDB) + config nginx + file tambahan (mis. `.env`) | Harian, jam bisa diatur | `daily/` 7 hari, `weekly/` (Minggu) 35 hari, `monthly/` (tanggal 1) 180 hari |
+| Bucket MinIO (opsional) | Mingguan atau bulanan | `assets/current/`; file yang dihapus/diubah dipindah ke `assets/deleted/<tanggal>/` |
+
+**Mengaktifkan.** Di VPS baru, `setup.sh` menawarkan langkah ini di akhir. Di
+server yang sudah berjalan tidak perlu mengulang `setup.sh`:
+
+```
+scp scripts/gdrive-backup.sh root@ip:/root/
+sudo bash /root/gdrive-backup.sh setup
+```
+
+Wizard memandu: menghubungkan Google Drive (butuh rclone juga di laptop untuk
+login Google, karena server tidak punya browser), passphrase enkripsi,
+database yang di-backup, file tambahan, MinIO, notifikasi, dan jam backup.
+Di akhir ada uji coba backup pertama.
+
+**Perintah sehari-hari:**
+
+```
+sudo /root/vps-init-helper/scripts/gdrive-backup.sh status   # backup terbaru di Drive
+sudo /root/vps-init-helper/scripts/gdrive-backup.sh run      # backup sekarang
+tail -f /root/vps-init-helper/logs/gdrive-backup.log
+```
+
+**Restore dari Google Drive** (di server baru, setelah `setup.sh` dan
+`gdrive-backup.sh setup` atau minimal `rclone config`):
+
+```
+rclone copy gdrive:vps-backups/<host>/daily/<nama-archive>.tar.gz.gpg /root/
+sudo /root/vps-init-helper/scripts/restore.sh /root/<nama-archive>.tar.gz.gpg
+```
+
+File tambahan (`.env` dan sejenisnya) ada di folder `extra-files/` di dalam
+archive dan tidak dipulihkan otomatis oleh `restore.sh`. Aset MinIO dipulihkan
+dengan `rclone copy gdrive:.../assets/current/<bucket> <remote-minio>:<bucket>`.
+
+**Penting:**
+
+- Passphrase tersimpan di `/root/vps-init-helper/backup-passphrase` agar cron
+  bisa berjalan tanpa ditanya. **Simpan juga di password manager.** Kalau server
+  rusak, file itu ikut hilang dan backup di Drive tidak bisa dibuka.
+- Kalau backup gagal, notifikasi dikirim ke Telegram. Isi juga URL
+  [healthchecks.io](https://healthchecks.io) di wizard: kalau cron berhenti
+  total (misalnya lupa dipasang setelah pindah server), healthchecks.io yang
+  memberi tahu.
+- Pilih scope `drive.file` saat membuat remote rclone, supaya rclone hanya bisa
+  melihat file yang ia buat sendiri, bukan seluruh isi Google Drive.
+- Uji restore secara berkala. Backup yang tidak pernah diuji belum tentu bisa dipakai.
+- PostgreSQL dari repo PGDG (`/usr/pgsql-XX/bin`) terdeteksi otomatis; versi
+  `pg_dumpall` harus sama atau lebih baru dari versi server PostgreSQL.
 
 ## Catatan keamanan
 
