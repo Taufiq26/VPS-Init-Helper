@@ -49,7 +49,28 @@ Di VPS baru, sebagai root:
 sudo bash setup.sh
 ```
 
-Script akan bertanya beberapa hal secara interaktif: nama client/project (untuk
+Di awal, script menanyakan mode setup:
+
+- **Full**: semua langkah step-by-step, untuk VPS baru.
+- **Partial**: pilih modul tertentu saja dari daftar bernomor, untuk server yang
+  sudah berjalan. Contoh: hanya database/MinIO, hanya auto backup Google Drive,
+  atau hanya monitoring. User dan notifikasi Telegram dari setup sebelumnya tetap
+  dipakai, dan laporan lama tidak ditimpa kecuali modul `reports` dipilih.
+
+Menu bisa dilewati dengan argumen:
+
+```
+sudo bash setup.sh --full
+sudo bash setup.sh --only=databases,gdrive
+```
+
+Nama modul: `system` `user` `telegram` `firewall` `fail2ban` `nginx`
+`databases` `docker` `node` `tools` `monitoring` `gdrive` `lynis` `reports`.
+Modul `databases` tetap menanyakan satu per satu (MySQL/MariaDB, PostgreSQL,
+MongoDB, Redis, MinIO), jadi untuk "hanya MinIO" pilih `databases` lalu jawab
+`y` hanya untuk MinIO.
+
+Di mode Full, script akan bertanya beberapa hal secara interaktif: nama client/project (untuk
 laporan), hostname/timezone, username baru + SSH public key, database mana saja
 yang mau di-install, notifikasi Telegram, pembatasan IP Cloudflare, dan modul
 monitoring mana yang mau diaktifkan (Monit/logwatch/AIDE). Semua yang lain
@@ -105,6 +126,7 @@ scripts/
   gdrive-backup.sh     # auto backup Google Drive — identik dengan yang di-embed setup.sh
 tests/
   gdrive-backup.test.sh  # integration test di Docker (PostgreSQL + MinIO, tanpa akun Google)
+  setup-modes.test.sh    # test pemilihan mode full/partial (semua instalasi di-stub)
 migration.md            # referensi — identik dengan yang di-generate setup.sh
 README.md              # dokumen ini
 ```

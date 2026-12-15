@@ -45,6 +45,8 @@ LOGWATCH_INSTALLED="no"
 AIDE_INSTALLED="no"
 LYNIS_SCORE="N/A"
 GDRIVE_BACKUP_ENABLED="no"
+SETUP_MODE=""
+SELECTED_MODULES=()
 
 COLOR_RESET='\033[0m'
 COLOR_INFO='\033[0;32m'
@@ -2860,44 +2862,196 @@ print_summary() {
 # Main
 # ============================================================
 
+# ============================================================
+# Mode setup: full atau partial (pilih modul)
+# ============================================================
+
+MODULE_KEYS=(system user telegram firewall fail2ban nginx databases docker node tools monitoring gdrive lynis reports)
+
+module_label() {
+  case "$1" in
+    system)     echo "Sistem dasar: hostname, timezone, update paket, swap" ;;
+    user)       echo "User sudo baru + SSH key" ;;
+    telegram)   echo "Notifikasi Telegram" ;;
+    firewall)   echo "Firewall + opsi kunci port 80/443 ke IP Cloudflare" ;;
+    fail2ban)   echo "fail2ban (proteksi brute-force SSH)" ;;
+    nginx)      echo "nginx" ;;
+    databases)  echo "Database & storage: MySQL/MariaDB, PostgreSQL, MongoDB, Redis, MinIO" ;;
+    docker)     echo "Docker + Docker Compose" ;;
+    node)       echo "nvm + Node.js LTS + PM2 (butuh user non-root)" ;;
+    tools)      echo "Tools tambahan: htop, tmux, ncdu, net-tools, unattended-upgrades" ;;
+    monitoring) echo "Monitoring: Monit, logwatch, AIDE" ;;
+    gdrive)     echo "Auto backup harian ke Google Drive" ;;
+    lynis)      echo "Audit keamanan Lynis" ;;
+    reports)    echo "Laporan: install-report, security.md, migration.md, client-report" ;;
+  esac
+}
+
+is_valid_module() {
+  local key
+  for key in "${MODULE_KEYS[@]}"; do
+    [ "$key" = "$1" ] && return 0
+  done
+  return 1
+}
+
+module_selected() {
+  [ "$SETUP_MODE" = "full" ] && return 0
+  local key
+  for key in "${SELECTED_MODULES[@]}"; do
+    [ "$key" = "$1" ] && return 0
+  done
+  return 1
+}
+
+usage_setup() {
+  echo "Usage: sudo bash setup.sh [--full | --only=modul1,modul2]"
+  echo "Tanpa argumen, mode dipilih lewat menu. Modul: ${MODULE_KEYS[*]}"
+}
+
+# --full / --only=a,b melewati menu, berguna untuk menjalankan ulang modul
+# tertentu di server yang sudah berjalan.
+parse_args() {
+  local arg key
+  for arg in "$@"; do
+    case "$arg" in
+      --full) SETUP_MODE="full" ;;
+      --only=*)
+        SETUP_MODE="partial"
+        IFS=',' read -ra SELECTED_MODULES <<< "${arg#--only=}"
+        for key in "${SELECTED_MODULES[@]}"; do
+          is_valid_module "$key" || { log_error "Modul '$key' tidak dikenal."; usage_setup; exit 1; }
+        done
+        [ "${#SELECTED_MODULES[@]}" -gt 0 ] || { log_error "--only butuh minimal satu modul."; usage_setup; exit 1; }
+        ;;
+      -h|--help) usage_setup; exit 0 ;;
+      *) log_error "Argumen tidak dikenal: $arg"; usage_setup; exit 1 ;;
+    esac
+  done
+}
+
+select_modules() {
+  local i=1 key input number is_valid
+  echo
+  for key in "${MODULE_KEYS[@]}"; do
+    printf '  %2d) %s\n' "$i" "$(module_label "$key")"
+    i=$((i + 1))
+  done
+  while true; do
+    read -rp "Nomor modul, pisahkan spasi atau koma (contoh: 7 12): " input
+    SELECTED_MODULES=()
+    is_valid="yes"
+    for number in ${input//,/ }; do
+      if [[ "$number" =~ ^[0-9]+$ ]] && [ "$number" -ge 1 ] && [ "$number" -le "${#MODULE_KEYS[@]}" ]; then
+        SELECTED_MODULES+=("${MODULE_KEYS[$((number - 1))]}")
+      else
+        log_warn "Nomor '$number' tidak valid."
+        is_valid="no"
+      fi
+    done
+    if [ "$is_valid" = "yes" ] && [ "${#SELECTED_MODULES[@]}" -gt 0 ]; then
+      break
+    fi
+    log_warn "Pilih minimal satu nomor yang valid."
+  done
+}
+
+choose_setup_mode() {
+  [ -z "$SETUP_MODE" ] || return 0
+  log_step "Mode setup"
+  echo "  1) Full    — semua langkah step-by-step (untuk VPS baru)"
+  echo "  2) Partial — pilih modul tertentu saja (untuk server yang sudah berjalan)"
+  local ans
+  read -rp "Pilih [1/2] (default 1): " ans
+  case "${ans:-1}" in
+    1) SETUP_MODE="full" ;;
+    2) SETUP_MODE="partial"; select_modules ;;
+    *) log_warn "Pilihan tidak dikenal, memakai mode Full."; SETUP_MODE="full" ;;
+  esac
+}
+
+# Mode partial melewati langkah user/Telegram, jadi hasil setup sebelumnya
+# dibaca ulang supaya modul lain (Node/PM2, Docker, Monit) tetap memakainya.
+load_previous_state() {
+  if [ -z "$NEW_USER" ] && [ -f "$STATE_DIR/user_created.done" ]; then
+    NEW_USER="$(cat "$STATE_DIR/user_created.done")"
+  fi
+  if [ -f "$OUTPUT_DIR/telegram.conf" ] && [ -x "$SCRIPTS_DIR/notify-telegram.sh" ]; then
+    TELEGRAM_ENABLED="yes"
+  fi
+}
+
+print_partial_summary() {
+  echo -e "\n${COLOR_STEP}============================================================${COLOR_RESET}"
+  echo -e "${COLOR_INFO} Setup partial selesai: ${SELECTED_MODULES[*]}${COLOR_RESET}"
+  echo -e "${COLOR_STEP}============================================================${COLOR_RESET}"
+  local item
+  for item in "${INSTALLED_ITEMS[@]}"; do
+    echo "- $item"
+  done
+  echo
+  echo "Laporan lama di $OUTPUT_DIR tidak diubah. Jalankan modul 'reports' untuk memperbaruinya."
+}
+
+run_selected_modules() {
+  if module_selected reports; then ask_client_info; fi
+  if [ "$SETUP_MODE" = "partial" ] && ! module_selected system; then refresh_package_index; fi
+  if module_selected system; then
+    configure_hostname_timezone
+    system_update
+    setup_swap
+  fi
+  if module_selected user; then create_new_user; fi
+  if module_selected telegram; then setup_telegram_alerts; fi
+  if module_selected firewall; then setup_firewall; fi
+  if module_selected fail2ban; then setup_fail2ban; fi
+  if module_selected nginx; then install_nginx; fi
+  if module_selected databases; then select_and_install_databases; fi
+  if module_selected docker && ! install_docker; then
+    log_warn "Docker tidak ter-install. Kamu bisa coba install manual nanti."
+  fi
+  if module_selected node && ! install_node_pm2; then
+    log_warn "Node.js/PM2 tidak ter-install. Kamu bisa coba install manual nanti."
+  fi
+  if module_selected tools; then install_misc_tools; fi
+  if module_selected monitoring; then
+    install_monit
+    install_logwatch
+    install_aide
+  fi
+  # Selalu ditulis: dipakai cron refresh IP Cloudflare dan untuk migrasi.
+  write_helper_scripts
+  if module_selected gdrive; then setup_gdrive_backup; fi
+  if module_selected lynis; then install_lynis; fi
+  if module_selected reports; then
+    generate_report
+    generate_security_md
+    generate_migration_md
+    generate_client_report
+  fi
+}
+
+refresh_package_index() {
+  log_step "Memperbarui metadata paket (dnf makecache)"
+  dnf makecache -y > /dev/null || log_warn "dnf makecache gagal, lanjut."
+}
+
 main() {
   require_root
   guard_os_family
+  parse_args "$@"
   print_banner
 
   mkdir -p "$OUTPUT_DIR" "$STATE_DIR" "$SCRIPTS_DIR"
 
-  ask_client_info
-  configure_hostname_timezone
-  system_update
-  setup_swap
-  create_new_user
-  setup_telegram_alerts
-  setup_firewall
-  setup_fail2ban
-  install_nginx
-  select_and_install_databases
-
-  if ! install_docker; then
-    log_warn "Docker tidak ter-install. Kamu bisa coba install manual nanti."
+  load_previous_state
+  choose_setup_mode
+  run_selected_modules
+  if [ "$SETUP_MODE" = "full" ]; then
+    print_summary
+  else
+    print_partial_summary
   fi
-  if ! install_node_pm2; then
-    log_warn "Node.js/PM2 tidak ter-install. Kamu bisa coba install manual nanti."
-  fi
-
-  install_misc_tools
-  install_monit
-  install_logwatch
-  install_aide
-
-  write_helper_scripts
-  setup_gdrive_backup
-  install_lynis
-  generate_report
-  generate_security_md
-  generate_migration_md
-  generate_client_report
-  print_summary
 }
 
 main "$@"
