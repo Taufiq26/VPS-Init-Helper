@@ -58,7 +58,9 @@ fi
 if [ -f "$WORKDIR/postgres-all-databases.sql" ]; then
   if command -v psql >/dev/null 2>&1; then
     echo "==> Restoring PostgreSQL..."
-    sudo -u postgres psql -f "$WORKDIR/postgres-all-databases.sql"
+    # Dibaca root lalu dialirkan lewat stdin: WORKDIR (mktemp -d) chmod 700,
+    # jadi user postgres tidak bisa membuka file di dalamnya dengan psql -f.
+    (cd / && sudo -u postgres psql) < "$WORKDIR/postgres-all-databases.sql"
   else
     echo "  ! Dump PostgreSQL ditemukan tapi 'psql' tidak terinstall di server ini. Lewati." >&2
   fi
