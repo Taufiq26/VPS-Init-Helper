@@ -126,6 +126,21 @@ Repo ini sendiri menyimpan salinan `scripts/backup.sh`, `scripts/restore.sh`,
 dan `migration.md` secara terpisah supaya bisa direview/di-version-control —
 isinya identik dengan yang ditulis `setup.sh` ke server.
 
+**`setup.sh` tidak mengunduh apa pun dari GitHub.** Skrip yang ditulisnya ke
+server adalah salinan yang tertanam di dalam file `setup.sh` itu sendiri. Jadi:
+
+- Sebelum meng-copy `setup.sh` ke server, perbarui dulu repo di laptopmu
+  (`git pull`), atau unduh langsung versi terbaru dari branch `main`.
+- Server yang sudah terpasang **tidak** ikut terbarui saat repo berubah. Untuk
+  memperbarui skrip backup di server lama, copy file terbarunya lalu jalankan
+  `setup` lagi (config lama dipakai sebagai default):
+
+  ```
+  scp scripts/gdrive-backup.sh root@ip:/root/
+  sudo bash /root/gdrive-backup.sh setup
+  scp scripts/restore.sh root@ip:/root/vps-init-helper/scripts/restore.sh
+  ```
+
 ## Struktur repo
 
 ```
@@ -186,32 +201,104 @@ Kalau server ini akan jadi cadangan dan backup pindah ke server lain, pasang
 dan uji dulu backup di server baru minimal 1–2 malam, baru jalankan `disable`
 di server lama, supaya tidak ada malam tanpa backup.
 
-**Restore dari Google Drive** (di server baru, setelah `setup.sh` dan
+#### Restore dari Google Drive
+
+Di bawah ini, **`<remote>:<folder-backup>`** adalah tujuan backup yang kamu isi
+di wizard, misalnya `gdrive-bara:backups_kbp/BC`. Lihat nilainya di baris
+`RCLONE_REMOTE` pada `/root/vps-init-helper/gdrive-backup.conf`, atau buka
+foldernya di Google Drive. Isinya:
+
+```
+<remote>:<folder-backup>/
+├── daily/      vps-backup-<host>-<tanggal>-<jam>.tar.gz.gpg   (DB + config + file tambahan)
+├── weekly/     salinan hari Minggu
+├── monthly/    salinan tanggal 1
+└── assets-enc/ aset MinIO terenkripsi (current/ = terbaru, deleted/ = berkas yang dihapus/diganti)
+```
+
+> **Saat mengetik passphrase:** jalankan perintah sampai baris yang meminta
+> passphrase saja, lalu paste passphrase-nya **terpisah**. Kalau semua perintah
+> di-paste sekaligus, baris perintah berikutnya ikut terbaca sebagai passphrase
+> dan hasilnya "passphrase salah" atau `directory not found`.
+
+**1. Ambil archive dari Drive** (di server tujuan, setelah `setup.sh` dan
 `gdrive-backup.sh setup` atau minimal `rclone config`):
 
 ```
-rclone copy gdrive:vps-backups/<host>/daily/<nama-archive>.tar.gz.gpg /root/
-sudo /root/vps-init-helper/scripts/restore.sh /root/<nama-archive>.tar.gz.gpg
+rclone lsf <remote>:<folder-backup>/daily                     # lihat daftar archive
+rclone copy <remote>:<folder-backup>/daily/<nama-archive> /root/
+# contoh: rclone copy gdrive-bara:backups_kbp/BC/daily/vps-backup-wecareTom-20261218-140025.tar.gz.gpg /root/
 ```
 
-File tambahan (`.env` dan sejenisnya) ada di folder `extra-files/` di dalam
-archive dan tidak dipulihkan otomatis oleh `restore.sh`.
+**2a. Cek isi archive tanpa memulihkan apa pun** (aman, bisa di laptop juga):
 
-**Restore aset MinIO terenkripsi.** Isi dan nama file di `assets-enc/` hanya bisa
+```
+mkdir uji && cd uji
+gpg --no-symkey-cache --pinentry-mode loopback -d /root/<nama-archive> > isi.tar.gz   # ketik passphrase
+tar -tzvf isi.tar.gz | head -30                       # daftar isi
+tar -xzf isi.tar.gz
+grep '^CREATE DATABASE' postgres-all-databases.sql    # database yang ikut
+ls -R extra-files | head                              # file tambahan (.env dll)
+```
+
+File tambahan disimpan dengan path lengkapnya, jadi beberapa `.env` tidak saling
+menimpa, contoh `extra-files/home/app/www/api/.env` dan
+`extra-files/home/app/www/web/.env`. Kembalikan manual ke path aslinya.
+**Hapus folder `uji` setelah selesai**: isinya tidak terenkripsi.
+
+**2b. Restore penuh ke server baru:**
+
+```
+sudo /root/vps-init-helper/scripts/restore.sh /root/<nama-archive>
+sudo PG_PORT=5433 /root/vps-init-helper/scripts/restore.sh /root/<nama-archive>   # PostgreSQL di port lain
+```
+
+`restore.sh` memulihkan **semua** database di archive sekaligus, lalu
+**mengganti config nginx** (yang lama dicadangkan ke `/etc/nginx.bak-<tanggal>`).
+Itu cocok untuk server baru, bukan untuk server yang sedang dipakai. Port
+PostgreSQL dibaca dari env `PG_PORT`, lalu dari `gdrive-backup.conf`, lalu 5432.
+Kalau ada database PostgreSQL di archive yang **sudah ada** di server,
+`restore.sh` membatalkan semuanya sebelum ada yang dipulihkan, supaya data lama
+tidak tercampur.
+
+**2c. Restore satu database saja** (misalnya hanya `kbp_resident_prod`, ke
+server yang sedang jalan). Ekstrak archive seperti langkah 2a, lalu:
+
+```
+DB=kbp_resident_prod; PORT=5432
+awk -v db="$DB" '
+  /^\\connect / { name=$NF; gsub(/["\047]|dbname=/, "", name); on=(name==db); next }
+  /^-- PostgreSQL database dump complete/ { on=0 }
+  on' postgres-all-databases.sql > "$DB.sql"
+head -20 "$DB.sql"                                     # pastikan isinya database yang benar
+cd / && sudo -u postgres createdb -p "$PORT" "$DB-pulih"
+sudo -u postgres psql -p "$PORT" -d "$DB-pulih" < "$OLDPWD/$DB.sql"
+```
+
+Hasilnya database baru `<nama>-pulih`, database asli tidak disentuh. Periksa
+isinya dulu, baru putuskan: ambil sebagian data darinya, atau ganti nama
+database (`ALTER DATABASE ... RENAME TO ...`) saat aplikasi dihentikan. Hak
+akses role aplikasi mungkin perlu diberikan ulang (`ALTER DATABASE ... OWNER TO ...`).
+
+**3. Restore aset MinIO terenkripsi.** Isi dan nama file di `assets-enc/` hanya bisa
 dibaca dengan passphrase backup. Remote pembuka dibuat lewat environment, jadi
 passphrase tidak tersimpan di disk:
 
 ```
-read -rsp "Passphrase backup: " P; echo
+read -rsp "Passphrase backup: " P; echo                # paste passphrase di sini, terpisah
 export RCLONE_CONFIG_DEC_TYPE=crypt
-export RCLONE_CONFIG_DEC_REMOTE=gdrive:vps-backups/<host>/assets-enc
+export RCLONE_CONFIG_DEC_REMOTE=<remote>:<folder-backup>/assets-enc
 export RCLONE_CONFIG_DEC_PASSWORD="$(printf '%s' "$P" | rclone obscure -)"; unset P
-rclone ls dec:current                                # daftar file asli
+rclone lsf dec:current                                 # harus tampil nama bucket asli
+rclone size dec:current/<bucket>                       # jumlah & ukuran berkas
 rclone copy dec:current/<bucket> <remote-minio>:<bucket>
 ```
 
+`directory not found` di sini hampir selalu berarti passphrase-nya salah: nama
+folder ikut terenkripsi, jadi passphrase lain menghasilkan nama yang tidak ada.
+
 Aset yang tidak dienkripsi dipulihkan langsung dengan
-`rclone copy gdrive:.../assets/current/<bucket> <remote-minio>:<bucket>`.
+`rclone copy <remote>:<folder-backup>/assets/current/<bucket> <remote-minio>:<bucket>`.
 
 **Penting:**
 

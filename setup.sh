@@ -1227,6 +1227,12 @@ BACKUP_SCRIPT_EOF
 # already exist).
 #
 # Usage: sudo ./restore.sh <backup-archive.tar.gz.gpg>
+#        sudo PG_PORT=5433 ./restore.sh <archive>   # PostgreSQL di port lain
+#
+# PG_PORT diambil dari env, lalu dari /root/vps-init-helper/gdrive-backup.conf,
+# lalu default 5432. Database PostgreSQL yang sudah ada di server TIDAK ditimpa:
+# restore dibatalkan sebelum apa pun dipulihkan. Untuk memulihkan satu database
+# saja, lihat README bagian "Restore satu database saja".
 
 set -euo pipefail
 
@@ -1241,6 +1247,16 @@ if [ ! -f "$ARCHIVE" ]; then
 fi
 if [ "$(id -u)" -ne 0 ]; then
   echo "Jalankan sebagai root: sudo ./restore.sh <archive>" >&2
+  exit 1
+fi
+
+GDRIVE_CONF="/root/vps-init-helper/gdrive-backup.conf"
+if [ -z "${PG_PORT:-}" ] && [ -f "$GDRIVE_CONF" ]; then
+  PG_PORT="$(sed -n "s/^PG_PORT=['\"]\{0,1\}\([0-9][0-9]*\)['\"]\{0,1\}$/\1/p" "$GDRIVE_CONF" | tail -n 1)"
+fi
+PG_PORT="${PG_PORT:-5432}"
+if ! [[ "$PG_PORT" =~ ^[0-9]+$ ]]; then
+  echo "PG_PORT harus angka (sekarang '$PG_PORT')." >&2
   exit 1
 fi
 
@@ -1260,6 +1276,36 @@ echo "==> Mengekstrak backup..."
 tar -xzf "$TAR_TMP" -C "$WORKDIR"
 rm -f "$TAR_TMP"
 
+pg_psql() {
+  (cd / && sudo -u postgres psql -p "$PG_PORT" "$@")
+}
+
+abort_restore() {
+  echo "$1" >&2
+  rm -rf "$WORKDIR"
+  exit 1
+}
+
+# pg_dumpall tidak memakai --clean: kalau database tujuan sudah ada, CREATE DATABASE
+# gagal lalu datanya ditambahkan ke database lama (data campur/duplikat). Karena
+# itu restore dibatalkan sebelum apa pun dipulihkan, termasuk MySQL dan nginx.
+check_postgres_targets() {
+  local dump="$WORKDIR/postgres-all-databases.sql" server_dbs existing
+  [ -f "$dump" ] && command -v psql >/dev/null 2>&1 || return 0
+  server_dbs="$(pg_psql -Atc 'SELECT datname FROM pg_database')" \
+    || abort_restore "Tidak bisa terhubung ke PostgreSQL di port $PG_PORT. Set PG_PORT kalau portnya lain."
+  existing="$(sed -n 's/^CREATE DATABASE "\{0,1\}\([^" ]*\)"\{0,1\} .*/\1/p' "$dump" \
+    | grep -Fxf <(printf '%s\n' "$server_dbs") || true)"
+  [ -z "$existing" ] && return 0
+  echo "Dibatalkan: database berikut sudah ada di PostgreSQL port $PG_PORT:" >&2
+  printf '  - %s\n' $existing >&2
+  abort_restore "Tidak ada yang dipulihkan. Pilih salah satu:
+  - restore satu database saja (README: \"Restore satu database saja\"), atau
+  - kalau memang ingin mengganti semuanya, hapus dulu database itu lalu ulangi."
+}
+check_postgres_targets
+
+# --- MySQL / MariaDB ---
 if [ -f "$WORKDIR/mysql-all-databases.sql" ]; then
   if command -v mysql >/dev/null 2>&1; then
     echo "==> Restoring MySQL/MariaDB..."
@@ -1275,17 +1321,19 @@ if [ -f "$WORKDIR/mysql-all-databases.sql" ]; then
   fi
 fi
 
+# --- PostgreSQL ---
 if [ -f "$WORKDIR/postgres-all-databases.sql" ]; then
   if command -v psql >/dev/null 2>&1; then
-    echo "==> Restoring PostgreSQL..."
+    echo "==> Restoring PostgreSQL (port $PG_PORT)..."
     # Dibaca root lalu dialirkan lewat stdin: WORKDIR (mktemp -d) chmod 700,
     # jadi user postgres tidak bisa membuka file di dalamnya dengan psql -f.
-    (cd / && sudo -u postgres psql) < "$WORKDIR/postgres-all-databases.sql"
+    pg_psql < "$WORKDIR/postgres-all-databases.sql"
   else
     echo "  ! Dump PostgreSQL ditemukan tapi 'psql' tidak terinstall di server ini. Lewati." >&2
   fi
 fi
 
+# --- MongoDB ---
 if [ -d "$WORKDIR/mongodb-dump" ]; then
   if command -v mongorestore >/dev/null 2>&1; then
     echo "==> Restoring MongoDB..."
@@ -1303,6 +1351,7 @@ if [ -d "$WORKDIR/mongodb-dump" ]; then
   fi
 fi
 
+# --- nginx config ---
 if [ -d "$WORKDIR/nginx-config" ]; then
   echo "==> Restoring nginx config..."
   TS="$(date +%Y%m%d-%H%M%S)"
@@ -1319,6 +1368,7 @@ if [ -d "$WORKDIR/nginx-config" ]; then
   fi
 fi
 
+# --- telegram.conf ---
 if [ -f "$WORKDIR/telegram.conf" ]; then
   echo "==> Memulihkan konfigurasi notifikasi Telegram..."
   mkdir -p /root/vps-init-helper

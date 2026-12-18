@@ -16,11 +16,14 @@ export TEST_MINIO_SECRET="$(random_hex)"
 cleanup() { docker rm -f "$MINIO" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-echo "== Salinan gdrive-backup.sh di setup.sh & setup-rocky8.sh harus identik"
-for f in setup.sh scripts/setup-rocky8.sh; do
-  awk '/<<.GDRIVE_BACKUP_SCRIPT_EOF.$/{f=1;next}/^GDRIVE_BACKUP_SCRIPT_EOF$/{f=0}f' "$REPO/$f" \
-    | diff -q - "$REPO/scripts/gdrive-backup.sh" >/dev/null \
-    || { echo "  FAIL: salinan di $f berbeda dari scripts/gdrive-backup.sh"; exit 1; }
+echo "== Salinan gdrive-backup.sh & restore.sh di setup.sh & setup-rocky8.sh harus identik"
+for pair in GDRIVE_BACKUP:gdrive-backup RESTORE:restore; do
+  marker="${pair%%:*}_SCRIPT_EOF"; name="${pair##*:}.sh"
+  for f in setup.sh scripts/setup-rocky8.sh; do
+    awk -v m="$marker" '$0 ~ "<<." m ".$" {f=1; next} $0 == m {f=0} f' "$REPO/$f" \
+      | diff -q - "$REPO/scripts/$name" >/dev/null \
+      || { echo "  FAIL: salinan $name di $f berbeda dari scripts/$name"; exit 1; }
+  done
 done
 echo "  PASS: identik"
 
