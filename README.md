@@ -172,8 +172,19 @@ Di akhir ada uji coba backup pertama.
 ```
 sudo /root/vps-init-helper/scripts/gdrive-backup.sh status   # backup terbaru di Drive
 sudo /root/vps-init-helper/scripts/gdrive-backup.sh run      # backup sekarang
+sudo /root/vps-init-helper/scripts/gdrive-backup.sh disable  # hentikan jadwal otomatis
+sudo /root/vps-init-helper/scripts/gdrive-backup.sh enable   # nyalakan lagi jadwal otomatis
 tail -f /root/vps-init-helper/logs/gdrive-backup.log
 ```
+
+`disable` hanya menghapus jadwal cron. Config, passphrase, remote rclone, dan
+backup yang sudah ada di Drive tetap ada, jadi `enable` tidak perlu wizard ulang.
+Selama nonaktif, backup lama di Drive tidak dibersihkan otomatis. Menjalankan
+`setup` lagi juga menyalakan jadwalnya kembali.
+
+Kalau server ini akan jadi cadangan dan backup pindah ke server lain, pasang
+dan uji dulu backup di server baru minimal 1–2 malam, baru jalankan `disable`
+di server lama, supaya tidak ada malam tanpa backup.
 
 **Restore dari Google Drive** (di server baru, setelah `setup.sh` dan
 `gdrive-backup.sh setup` atau minimal `rclone config`):
