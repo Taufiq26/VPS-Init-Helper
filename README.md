@@ -152,7 +152,7 @@ secara otomatis setiap hari dan mengirimnya ke Google Drive lewat
 | Data | Jadwal | Disimpan di Google Drive |
 |---|---|---|
 | Dump database (PostgreSQL/MySQL/MongoDB) + config nginx + file tambahan (mis. `.env`) | Harian, jam bisa diatur | `daily/` 7 hari, `weekly/` (Minggu) 35 hari, `monthly/` (tanggal 1) 180 hari |
-| Bucket MinIO (opsional) | Harian, mingguan, atau bulanan | Terenkripsi (disarankan): `assets-enc/`. Tanpa enkripsi: `assets/`. File terbaru di `current/`, yang dihapus/diubah dipindah ke `deleted/<tanggal>/` |
+| Bucket MinIO (opsional) | Harian, mingguan, atau bulanan | Terenkripsi (disarankan): `assets-enc/`. Tanpa enkripsi: `assets/`. File terbaru di `current/`; yang dihapus/diganti dipindah ke `deleted/<tanggal>/` dan disimpan 30 hari (`KEEP_DELETED_DAYS`, 0 = selamanya) |
 
 **Mengaktifkan.** Di VPS baru, `setup.sh` menawarkan langkah ini di akhir. Di
 server yang sudah berjalan tidak perlu mengulang `setup.sh`:
@@ -208,6 +208,11 @@ Aset yang tidak dienkripsi dipulihkan langsung dengan
   tersimpan di `/root/vps-init-helper/backup-passphrase` agar cron bisa berjalan tanpa
   ditanya. **Simpan juga di password manager, sebaiknya oleh lebih dari satu orang.**
   Kalau server rusak, file itu ikut hilang dan backup di Drive tidak bisa dibuka.
+- Jadwal cron memakai **zona waktu server** (wizard menampilkannya). Cek dengan
+  `timedatectl`; ubah dengan `sudo timedatectl set-timezone Asia/Jakarta` lalu
+  `sudo systemctl restart crond` (Debian/Ubuntu: `cron`).
+- Aset tercadang sampai sinkron terakhir yang berhasil. Berkas yang dibuat lalu dihapus
+  di antara dua sinkron tidak pernah masuk backup.
 - Mengaktifkan enkripsi pada server yang sudah sinkron tanpa enkripsi membuat salinan
   baru di `assets-enc/`. Folder `assets/` lama tidak dihapus otomatis, hapus manual
   setelah salinan terenkripsi lengkap.
