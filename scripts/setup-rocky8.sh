@@ -28,6 +28,20 @@ SECURITY_FILE="$OUTPUT_DIR/security.md"
 MIGRATION_FILE="$OUTPUT_DIR/migration.md"
 NVM_VERSION="v0.40.1"
 
+# Port bisa diganti lewat environment, mis. kalau port standar dipakai tunnel
+# ke server DB lain: PG_PORT=5433 REDIS_PORT=6380 bash setup-rocky8.sh ...
+PG_PORT="${PG_PORT:-5432}"
+REDIS_PORT="${REDIS_PORT:-6379}"
+MINIO_PORT="${MINIO_PORT:-9000}"
+MINIO_CONSOLE_PORT="${MINIO_CONSOLE_PORT:-9001}"
+
+# dl.min.io membalas 410 Gone (MinIO Community Edition diarsipkan), jadi dipakai
+# binary fork komunitas pgsty/silo (dulu pgsty/minio). Versi + checksum dipin.
+MINIO_FORK_TAG="RELEASE.2026-12-07T07-00-00Z"
+MINIO_FORK_VERSION="20261207070000.0.0"
+MINIO_FORK_SHA256_AMD64="8667a204e198a8f5fa08d1a006dd5016ae7a44e48307c50eb4dcb56153e5e9ed"
+MINIO_FORK_SHA256_ARM64="106732f4e7b746cbb44ed7f28218e36b7dc25b3c80cf1062a9a66b557163b9da"
+
 INSTALLED_ITEMS=()
 SELECTED_DBS=()
 NEW_USER=""
@@ -126,6 +140,29 @@ dnf_install_if_missing() {
   if [ ${#to_install[@]} -gt 0 ]; then
     dnf install -y "${to_install[@]}"
   fi
+}
+
+# usage: require_free_port PORT NAMA_ENV LABEL
+require_free_port() {
+  local port="$1" env_name="$2" label="$3"
+  if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then
+    log_warn "$env_name='$port' tidak valid (harus 1024-65535)."
+    return 1
+  fi
+  if [ -n "$(ss -Hltn "sport = :$port")" ]; then
+    log_warn "Port $port sudah dipakai proses lain. Pilih port lain untuk $label, mis. $env_name=$((port + 1))."
+    return 1
+  fi
+}
+
+# SELinux hanya mengizinkan service listen di port berlabel tipe tertentu.
+# usage: allow_selinux_port TIPE PORT
+allow_selinux_port() {
+  local type="$1" port="$2"
+  command_exists selinuxenabled && selinuxenabled || return 0
+  dnf_install_if_missing policycoreutils-python-utils
+  semanage port -a -t "$type" -p tcp "$port" 2>/dev/null \
+    || semanage port -m -t "$type" -p tcp "$port"
 }
 
 detect_ssh_port() {
@@ -520,20 +557,28 @@ install_postgresql() {
     INSTALLED_ITEMS+=("PostgreSQL (sudah ada sebelumnya)")
     return 0
   fi
-  log_step "Install PostgreSQL"
-  dnf_install_if_missing postgresql-server postgresql-contrib
+  log_step "Install PostgreSQL (port $PG_PORT)"
+  require_free_port "$PG_PORT" PG_PORT PostgreSQL || return 1
+  dnf_install_if_missing postgresql-server postgresql-contrib || return 1
 
   if [ ! -d /var/lib/pgsql/data/base ]; then
-    /usr/bin/postgresql-setup --initdb
+    /usr/bin/postgresql-setup --initdb || return 1
   fi
-  systemctl enable --now postgresql >/dev/null 2>&1
+
+  # Default PG 10-13 menyimpan password sebagai md5, yang ditolak pg_hba
+  # scram-sha-256. Harus diset sebelum password pertama dibuat.
+  local pg_conf="/var/lib/pgsql/data/postgresql.conf"
+  sed -i -E '/^\s*(port|password_encryption)\s*=/d' "$pg_conf"
+  printf "port = %s\npassword_encryption = 'scram-sha-256'\n" "$PG_PORT" >> "$pg_conf"
 
   local pg_hba="/var/lib/pgsql/data/pg_hba.conf"
-  if [ -f "$pg_hba" ] && grep -qE '^\s*host\s+all\s+all\s+127\.0\.0\.1/32\s+ident' "$pg_hba"; then
-    sed -i -E 's/^(\s*host\s+all\s+all\s+127\.0\.0\.1\/32\s+)ident/\1scram-sha-256/' "$pg_hba"
-    sed -i -E 's/^(\s*host\s+all\s+all\s+::1\/128\s+)ident/\1scram-sha-256/' "$pg_hba"
-    log_info "pg_hba.conf: default 'ident' untuk koneksi localhost diganti ke 'scram-sha-256' (supaya login password bisa dipakai app)."
-    systemctl restart postgresql
+  sed -i -E 's/^(\s*host\s+all\s+all\s+(127\.0\.0\.1\/32|::1\/128)\s+)ident/\1scram-sha-256/' "$pg_hba"
+
+  allow_selinux_port postgresql_port_t "$PG_PORT" || return 1
+  systemctl enable postgresql >/dev/null 2>&1
+  if ! systemctl restart postgresql; then
+    log_warn "PostgreSQL gagal start. Cek: journalctl -u postgresql -n 50"
+    return 1
   fi
 
   local pg_password
@@ -541,12 +586,12 @@ install_postgresql() {
   local escaped_pw="${pg_password//\'/''}"
   # Dikirim lewat stdin, bukan argumen -c, supaya password tidak muncul di
   # `ps`/`/proc/<pid>/cmdline`.
-  sudo -u postgres psql >/dev/null <<SQL
+  (cd / && sudo -u postgres psql -v ON_ERROR_STOP=1 -p "$PG_PORT") >/dev/null <<SQL || return 1
 ALTER USER postgres WITH PASSWORD '${escaped_pw}';
 SQL
 
   mark_done "postgresql_install"
-  INSTALLED_ITEMS+=("PostgreSQL — password user 'postgres' sudah diset (SIMPAN sendiri, tidak disimpan script ini)")
+  INSTALLED_ITEMS+=("PostgreSQL (127.0.0.1:${PG_PORT}) — password user 'postgres' sudah diset (SIMPAN sendiri, tidak disimpan script ini)")
   log_info "Password user 'postgres' sudah diset. SIMPAN baik-baik, script ini tidak menyimpannya."
   return 0
 }
@@ -624,6 +669,29 @@ REPO_EOF
   return 0
 }
 
+# usage: download_minio_binary amd64|arm64
+download_minio_binary() {
+  local arch="$1" sha256="$MINIO_FORK_SHA256_AMD64" tmp
+  [ "$arch" = "arm64" ] && sha256="$MINIO_FORK_SHA256_ARM64"
+  local url="https://github.com/pgsty/silo/releases/download/${MINIO_FORK_TAG}/silo_${MINIO_FORK_VERSION}_linux_${arch}.tar.gz"
+
+  tmp="$(mktemp -d)"
+  if ! curl -fsSL "$url" -o "$tmp/minio.tar.gz"; then
+    log_warn "Gagal mengunduh $url. Melewati instalasi MinIO."
+    rm -rf "$tmp"; return 1
+  fi
+  if ! echo "$sha256  $tmp/minio.tar.gz" | sha256sum -c --status; then
+    log_warn "Checksum binary MinIO tidak cocok. Melewati instalasi MinIO."
+    rm -rf "$tmp"; return 1
+  fi
+  if ! tar -xzf "$tmp/minio.tar.gz" -C "$tmp" \
+    || ! install -m 755 "$(find "$tmp" -type f -name silo | head -1)" /usr/local/bin/minio; then
+    log_warn "Gagal memasang binary MinIO."
+    rm -rf "$tmp"; return 1
+  fi
+  rm -rf "$tmp"
+}
+
 install_minio() {
   if is_done "minio_install"; then
     log_info "MinIO sudah pernah di-setup sebelumnya, lewati."
@@ -639,11 +707,9 @@ install_minio() {
     *) log_warn "Arsitektur $(uname -m) tidak didukung binary resmi MinIO. Melewati instalasi MinIO."; return 1 ;;
   esac
 
-  if ! curl -fsSL "https://dl.min.io/server/minio/release/linux-${arch}/minio" -o /usr/local/bin/minio; then
-    log_warn "Gagal mengunduh binary MinIO. Melewati instalasi MinIO."
-    return 1
-  fi
-  chmod +x /usr/local/bin/minio
+  require_free_port "$MINIO_PORT" MINIO_PORT "MinIO API" || return 1
+  require_free_port "$MINIO_CONSOLE_PORT" MINIO_CONSOLE_PORT "MinIO Console" || return 1
+  download_minio_binary "$arch" || return 1
 
   getent group minio-user >/dev/null || groupadd -r minio-user
   id minio-user >/dev/null 2>&1 || useradd -M -r -g minio-user -s /usr/sbin/nologin minio-user
@@ -676,7 +742,7 @@ install_minio() {
 MINIO_ROOT_USER=${minio_user}
 MINIO_ROOT_PASSWORD=${minio_password}
 MINIO_VOLUMES="/var/lib/minio/data"
-MINIO_OPTS="--address :9000 --console-address :9001"
+MINIO_OPTS="--address 127.0.0.1:${MINIO_PORT} --console-address 127.0.0.1:${MINIO_CONSOLE_PORT}"
 EOF
   chmod 600 /etc/default/minio
 
@@ -705,11 +771,16 @@ WantedBy=multi-user.target
 MINIO_UNIT_EOF
 
   systemctl daemon-reload
-  systemctl enable --now minio >/dev/null 2>&1
+  systemctl enable minio >/dev/null 2>&1
+  if ! systemctl restart minio \
+    || ! curl -fsS --retry 10 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:${MINIO_PORT}/minio/health/live"; then
+    log_warn "MinIO gagal start. Cek: journalctl -u minio -n 50"
+    return 1
+  fi
 
   mark_done "minio_install"
-  INSTALLED_ITEMS+=("MinIO (AGPLv3) — API port 9000, Console port 9001, root user: ${minio_user} (password SIMPAN sendiri, tidak disimpan script ini). Port belum dibuka di firewalld (default localhost-only, lihat security.md).")
-  log_info "MinIO aktif (systemd service 'minio'). Console: http://<ip-server>:9001 — port belum dibuka firewalld, lihat security.md."
+  INSTALLED_ITEMS+=("MinIO (fork pgsty/silo, AGPLv3) — API 127.0.0.1:${MINIO_PORT}, Console 127.0.0.1:${MINIO_CONSOLE_PORT}, root user: ${minio_user} (password SIMPAN sendiri, tidak disimpan script ini). Hanya localhost; akses dari luar lewat nginx reverse proxy.")
+  log_info "MinIO aktif (systemd service 'minio') di 127.0.0.1:${MINIO_PORT}, Console 127.0.0.1:${MINIO_CONSOLE_PORT} — hanya localhost."
   return 0
 }
 
@@ -719,9 +790,13 @@ install_redis() {
     INSTALLED_ITEMS+=("Redis (sudah ada sebelumnya)")
     return 0
   fi
-  log_step "Install Redis"
-  dnf_install_if_missing redis
-  systemctl enable --now redis >/dev/null 2>&1
+  log_step "Install Redis (port $REDIS_PORT)"
+  require_free_port "$REDIS_PORT" REDIS_PORT Redis || return 1
+  # Default Rocky 8 adalah Redis 5; BullMQ menyarankan minimal 6.2.
+  if ! rpm -q redis >/dev/null 2>&1; then
+    dnf module reset -y redis >/dev/null && dnf module enable -y redis:6 >/dev/null || return 1
+  fi
+  dnf_install_if_missing redis || return 1
 
   local redis_conf="/etc/redis/redis.conf"
   [ -f "$redis_conf" ] || redis_conf="/etc/redis.conf"
@@ -729,12 +804,17 @@ install_redis() {
   local redis_password
   prompt_password_confirmed redis_password "Password Redis (requirepass) baru"
 
-  sed -i -E '/^\s*requirepass\s+/d' "$redis_conf"
-  printf 'requirepass %s\n' "$redis_password" >> "$redis_conf"
-  systemctl restart redis
+  sed -i -E '/^\s*(requirepass|port)\s+/d' "$redis_conf"
+  printf 'port %s\nrequirepass "%s"\n' "$REDIS_PORT" "$redis_password" >> "$redis_conf"
+  allow_selinux_port redis_port_t "$REDIS_PORT" || return 1
+  systemctl enable redis >/dev/null 2>&1
+  if ! systemctl restart redis; then
+    log_warn "Redis gagal start. Cek: journalctl -u redis -n 50"
+    return 1
+  fi
 
   mark_done "redis_install"
-  INSTALLED_ITEMS+=("Redis — requirepass sudah diset (SIMPAN sendiri, tidak disimpan script ini), bind 127.0.0.1 (default paket)")
+  INSTALLED_ITEMS+=("Redis — requirepass sudah diset (SIMPAN sendiri, tidak disimpan script ini), 127.0.0.1:${REDIS_PORT}")
   log_info "Redis aktif, requirepass sudah diset. SIMPAN baik-baik, script ini tidak menyimpannya."
   return 0
 }
@@ -1412,7 +1492,7 @@ write_gdrive_backup_script() {
 # Usage:
 #   sudo ./gdrive-backup.sh setup    wizard: rclone + Google Drive, config, cron, uji coba
 #   sudo ./gdrive-backup.sh run      backup database & config sekarang (dipakai cron harian)
-#   sudo ./gdrive-backup.sh assets   sinkron bucket MinIO ke remote (dipakai cron)
+#   sudo ./gdrive-backup.sh assets   sinkron bucket MinIO ke remote (dipakai cron), bisa terenkripsi
 #   sudo ./gdrive-backup.sh status   tampilkan backup terbaru di remote
 #
 # Bisa dipakai di server yang di-setup dengan setup.sh maupun server lain:
@@ -1432,6 +1512,7 @@ LOGROTATE_FILE="${VIH_LOGROTATE_FILE:-/etc/logrotate.d/vps-init-helper-gdrive-ba
 LOCK_FILE="${VIH_LOCK_FILE:-/run/vps-init-helper-gdrive-backup.lock}"
 ARCHIVE_PREFIX="vps-backup"
 MINIO_REMOTE="vihminio"
+CRYPT_REMOTE="vihcrypt"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 HOST="$(hostname -s 2>/dev/null || hostname)"
 
@@ -1445,6 +1526,7 @@ KEEP_WEEKLY_DAYS=35
 KEEP_MONTHLY_DAYS=180
 BACKUP_POSTGRES="no"
 PG_BIN_DIR=""
+PG_PORT=5432
 BACKUP_MYSQL="no"
 MYSQL_DEFAULTS_FILE=""
 BACKUP_MONGO="no"
@@ -1461,6 +1543,9 @@ MINIO_ACCESS_KEY=""
 MINIO_SECRET_KEY=""
 MINIO_BUCKETS=""
 ASSETS_REMOTE=""
+# yes = berkas MinIO dienkripsi rclone crypt memakai passphrase backup. Kosong (config
+# lama) dianggap no, supaya sinkron yang sudah berjalan tidak tiba-tiba upload ulang.
+ASSETS_ENCRYPT=""
 HEALTHCHECK_URL=""
 NOTIFY_ON_SUCCESS="no"
 DAILY_TIME="02:30"
@@ -1468,11 +1553,11 @@ DAILY_TIME="02:30"
 CONFIG_KEYS=(
   RCLONE_REMOTE PASSPHRASE_FILE LOCAL_DIR LOCAL_KEEP
   KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS
-  BACKUP_POSTGRES PG_BIN_DIR BACKUP_MYSQL MYSQL_DEFAULTS_FILE
+  BACKUP_POSTGRES PG_BIN_DIR PG_PORT BACKUP_MYSQL MYSQL_DEFAULTS_FILE
   BACKUP_MONGO MONGO_USER MONGO_AUTH_DB MONGO_CONFIG_FILE
   BACKUP_NGINX EXTRA_PATHS
   ASSETS_ENABLED ASSETS_SCHEDULE ASSETS_DAY MINIO_ENDPOINT MINIO_ACCESS_KEY
-  MINIO_SECRET_KEY MINIO_BUCKETS ASSETS_REMOTE
+  MINIO_SECRET_KEY MINIO_BUCKETS ASSETS_REMOTE ASSETS_ENCRYPT
   HEALTHCHECK_URL NOTIFY_ON_SUCCESS DAILY_TIME
 )
 
@@ -1521,7 +1606,7 @@ validate_config() {
     *) fail "RCLONE_REMOTE harus berformat nama-remote:folder (contoh gdrive:vps-backups/web)." ;;
   esac
   local key
-  for key in LOCAL_KEEP KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS ASSETS_DAY; do
+  for key in LOCAL_KEEP KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS ASSETS_DAY PG_PORT; do
     [[ "${!key}" =~ ^[0-9]+$ ]] || fail "$key harus angka (sekarang '${!key}')."
   done
 }
@@ -1588,8 +1673,8 @@ dump_postgres() {
     bin="$PG_BIN_DIR/pg_dumpall"
   fi
   command -v "$bin" >/dev/null 2>&1 || fail "pg_dumpall tidak ditemukan ($bin). Isi PG_BIN_DIR di $CONF_FILE."
-  step "Dump PostgreSQL"
-  (cd / && runuser -u postgres -- "$bin") > "$WORKDIR/postgres-all-databases.sql"
+  step "Dump PostgreSQL (port $PG_PORT)"
+  (cd / && runuser -u postgres -- "$bin" -p "$PG_PORT") > "$WORKDIR/postgres-all-databases.sql"
   [ -s "$WORKDIR/postgres-all-databases.sql" ] || fail "Hasil dump PostgreSQL kosong."
 }
 
@@ -1767,8 +1852,47 @@ export_minio_remote() {
   export "${prefix}_SECRET_ACCESS_KEY=$MINIO_SECRET_KEY"
 }
 
+assets_encrypted() {
+  [ "$ASSETS_ENCRYPT" = "yes" ]
+}
+
+# Folder asli di remote. Versi terenkripsi dipisah supaya tidak bercampur dengan
+# salinan lama yang belum terenkripsi.
+assets_base() {
+  if assets_encrypted; then
+    echo "${ASSETS_REMOTE:-$RCLONE_REMOTE/assets-enc}"
+  else
+    echo "${ASSETS_REMOTE:-$RCLONE_REMOTE/assets}"
+  fi
+}
+
 assets_destination() {
-  echo "${ASSETS_REMOTE:-$RCLONE_REMOTE/assets}"
+  if assets_encrypted; then
+    echo "$CRYPT_REMOTE:"
+  else
+    assets_base
+  fi
+}
+
+# usage: remote_join REMOTE PATH  ("x:" + "a" -> "x:a", "x:dir" + "a" -> "x:dir/a")
+remote_join() {
+  case "$1" in
+    *:) echo "$1$2" ;;
+    *) echo "$1/$2" ;;
+  esac
+}
+
+# Remote crypt juga lewat environment variable: passphrase tidak pernah ditulis ke
+# rclone.conf. Isi dan nama file di remote terenkripsi; untuk membukanya cukup
+# passphrase yang sama (lihat README, "Restore aset MinIO terenkripsi").
+export_crypt_remote() {
+  local prefix="RCLONE_CONFIG_${CRYPT_REMOTE^^}" obscured
+  [ -s "$PASSPHRASE_FILE" ] || fail "File passphrase $PASSPHRASE_FILE tidak ada atau kosong."
+  assert_private_file "$PASSPHRASE_FILE"
+  obscured="$(rclone obscure - < "$PASSPHRASE_FILE")"
+  export "${prefix}_TYPE=crypt"
+  export "${prefix}_REMOTE=$(assets_base)"
+  export "${prefix}_PASSWORD=$obscured"
 }
 
 # sync + --backup-dir: file yang dihapus/diubah di MinIO tidak hilang dari
@@ -1786,12 +1910,13 @@ cmd_assets() {
   require_commands rclone
   [ -n "$MINIO_BUCKETS" ] || fail "MINIO_BUCKETS kosong di $CONF_FILE."
   export_minio_remote
+  if assets_encrypted; then export_crypt_remote; fi
   local dest bucket
   dest="$(assets_destination)"
   for bucket in $MINIO_BUCKETS; do
-    step "Sinkron bucket $bucket ke $dest/current/$bucket"
-    rc sync "$MINIO_REMOTE:$bucket" "$dest/current/$bucket" \
-      --backup-dir "$dest/deleted/$TIMESTAMP/$bucket"
+    step "Sinkron bucket $bucket ke $(assets_base)/current/$bucket$(assets_encrypted && echo ' (terenkripsi)')"
+    rc sync "$MINIO_REMOTE:$bucket" "$(remote_join "$dest" "current/$bucket")" \
+      --backup-dir "$(remote_join "$dest" "deleted/$TIMESTAMP/$bucket")"
   done
   CURRENT_STEP=""
   log "Sinkron aset selesai."
@@ -1813,8 +1938,9 @@ cmd_status() {
     rc lsl "$RCLONE_REMOTE/$dir" 2>/dev/null | sort -k2,3 | tail -n 3 || echo "   (belum ada)"
   done
   if [ "$ASSETS_ENABLED" = "yes" ]; then
-    echo "== Aset: $(assets_destination)/current"
-    rc size "$(assets_destination)/current" 2>/dev/null || echo "   (belum ada)"
+    if assets_encrypted; then export_crypt_remote; fi
+    echo "== Aset: $(assets_base)/current$(assets_encrypted && echo ' (terenkripsi)')"
+    rc size "$(remote_join "$(assets_destination)" current)" 2>/dev/null || echo "   (belum ada)"
   fi
   echo "== Log terakhir"
   tail -n 5 "$LOG_DIR/gdrive-backup.log" 2>/dev/null || echo "   (belum ada log)"
@@ -1999,6 +2125,8 @@ setup_postgres_choice() {
   fi
   BACKUP_POSTGRES="yes"
   PG_BIN_DIR="${PG_BIN_DIR:-$detected_dir}"
+  ask PG_PORT "Port PostgreSQL di server ini (bukan port tunnel)" "$PG_PORT"
+  [[ "$PG_PORT" =~ ^[0-9]+$ ]] || fail "Port PostgreSQL harus angka."
   if [ -n "$PG_BIN_DIR" ]; then
     log "Memakai pg_dumpall dari $PG_BIN_DIR (versinya harus >= versi server PostgreSQL)."
   fi
@@ -2073,13 +2201,21 @@ setup_assets() {
   ask_secret secret "Secret key MinIO${MINIO_SECRET_KEY:+ (Enter = pakai yang lama)}"
   MINIO_SECRET_KEY="${secret:-$MINIO_SECRET_KEY}"
   ask MINIO_BUCKETS "Nama bucket (pisahkan spasi)" "$MINIO_BUCKETS"
-  ask schedule "Jadwal sinkron: weekly (Minggu) atau monthly" "$ASSETS_SCHEDULE"
+  ask schedule "Jadwal sinkron: daily, weekly (Minggu), atau monthly" "$ASSETS_SCHEDULE"
   case "$schedule" in
-    weekly|monthly) ASSETS_SCHEDULE="$schedule" ;;
-    *) fail "Jadwal harus weekly atau monthly." ;;
+    daily|weekly|monthly) ASSETS_SCHEDULE="$schedule" ;;
+    *) fail "Jadwal harus daily, weekly, atau monthly." ;;
   esac
   if [ "$ASSETS_SCHEDULE" = "monthly" ]; then
     ask ASSETS_DAY "Tanggal sinkron tiap bulan (1-28)" "$ASSETS_DAY"
+  fi
+  local encrypt_default="y"
+  if [ "$ASSETS_ENCRYPT" = "no" ]; then encrypt_default="n"; fi
+  if ask_yn "Enkripsi berkas MinIO dengan passphrase backup (disarankan)?" "$encrypt_default"; then
+    ASSETS_ENCRYPT="yes"
+  else
+    ASSETS_ENCRYPT="no"
+    log "PERINGATAN: berkas MinIO tersimpan TANPA enkripsi di $(assets_base)."
   fi
   export_minio_remote
   rc lsd "$MINIO_REMOTE:" > /dev/null || fail "Tidak bisa terhubung ke MinIO $MINIO_ENDPOINT dengan access key tersebut."
@@ -2145,6 +2281,8 @@ write_cron() {
   assets_when="$minute $assets_hour $ASSETS_DAY * *"
   if [ "$ASSETS_SCHEDULE" = "weekly" ]; then
     assets_when="$minute $assets_hour * * 0"
+  elif [ "$ASSETS_SCHEDULE" = "daily" ]; then
+    assets_when="$minute $assets_hour * * *"
   fi
   {
     echo "# vps-init-helper — auto backup ke Google Drive. Ubah lewat: sudo $INSTALL_PATH setup"
@@ -2178,7 +2316,7 @@ print_setup_summary() {
   echo "  Simpan       : harian $KEEP_DAILY_DAYS hari, mingguan $KEEP_WEEKLY_DAYS hari, bulanan $KEEP_MONTHLY_DAYS hari"
   echo "  Database     : PostgreSQL=$BACKUP_POSTGRES MySQL=$BACKUP_MYSQL MongoDB=$BACKUP_MONGO"
   echo "  File tambahan: ${EXTRA_PATHS:-(tidak ada)}"
-  echo "  Aset MinIO   : $ASSETS_ENABLED${MINIO_BUCKETS:+ ($MINIO_BUCKETS, $ASSETS_SCHEDULE)}"
+  echo "  Aset MinIO   : $ASSETS_ENABLED${MINIO_BUCKETS:+ ($MINIO_BUCKETS, $ASSETS_SCHEDULE$(assets_encrypted && echo ', terenkripsi'))}"
   echo "  Jadwal       : setiap hari jam $DAILY_TIME (cron: $CRON_FILE)"
   echo "  Config       : $CONF_FILE"
   echo "  Log          : $LOG_DIR/gdrive-backup.log"
@@ -2415,12 +2553,8 @@ di \`127.0.0.1\` saja. Kalau kamu memang butuh akses remote ke database, baru:
   perlu diubah kecuali memang butuh akses remote — kalau begitu, edit \`bind\`
   di \`/etc/redis/redis.conf\` (atau \`/etc/redis.conf\`), lalu buka port serupa
   dengan firewalld dibatasi IP tertentu.
-- **MinIO**: MinIO sendiri listen di semua interface (\`0.0.0.0:9000\`/\`9001\`),
-  tapi port API (9000) dan Console (9001) **belum dibuka di firewalld** secara
-  default — sama seperti database. Kalau butuh akses S3 API atau Console dari
-  luar: \`sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="<ip-trusted>" port port="9000" protocol="tcp" accept'\`
-  (ulangi untuk port 9001; JANGAN buka ke semua IP kalau bisa dihindari, dan
-  kalau memang harus publik, taruh nginx reverse proxy + TLS di depannya).
+- **MinIO**: API dan Console hanya listen di \`127.0.0.1\`. Kalau butuh akses
+  dari luar, taruh nginx reverse proxy + TLS di depannya.
 
 Kalau semua aplikasi kamu jalan di server yang sama (akses via localhost),
 biarkan default ini — jangan buka port DB/MinIO ke publik sama sekali.

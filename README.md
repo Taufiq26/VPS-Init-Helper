@@ -70,6 +70,17 @@ Modul `databases` tetap menanyakan satu per satu (MySQL/MariaDB, PostgreSQL,
 MongoDB, Redis, MinIO), jadi untuk "hanya MinIO" pilih `databases` lalu jawab
 `y` hanya untuk MinIO.
 
+**Port lain di Rocky Linux 8.** Kalau port standar sudah atau akan dipakai (misalnya
+tunnel ke server DB lain), tentukan port lewat environment:
+
+```
+sudo PG_PORT=5433 REDIS_PORT=6380 MINIO_PORT=9100 MINIO_CONSOLE_PORT=9101 \
+  bash setup.sh --only=databases
+```
+
+Port yang sedang dipakai proses lain ditolak sebelum ada yang di-install. `gdrive-backup.sh`
+menanyakan port PostgreSQL saat setup (`PG_PORT`); `backup.sh` masih menganggap port 5432.
+
 Di mode Full, script akan bertanya beberapa hal secara interaktif: nama client/project (untuk
 laporan), hostname/timezone, username baru + SSH public key, database mana saja
 yang mau di-install, notifikasi Telegram, pembatasan IP Cloudflare, dan modul
@@ -141,7 +152,7 @@ secara otomatis setiap hari dan mengirimnya ke Google Drive lewat
 | Data | Jadwal | Disimpan di Google Drive |
 |---|---|---|
 | Dump database (PostgreSQL/MySQL/MongoDB) + config nginx + file tambahan (mis. `.env`) | Harian, jam bisa diatur | `daily/` 7 hari, `weekly/` (Minggu) 35 hari, `monthly/` (tanggal 1) 180 hari |
-| Bucket MinIO (opsional) | Mingguan atau bulanan | `assets/current/`; file yang dihapus/diubah dipindah ke `assets/deleted/<tanggal>/` |
+| Bucket MinIO (opsional) | Harian, mingguan, atau bulanan | Terenkripsi (disarankan): `assets-enc/`. Tanpa enkripsi: `assets/`. File terbaru di `current/`, yang dihapus/diubah dipindah ke `deleted/<tanggal>/` |
 
 **Mengaktifkan.** Di VPS baru, `setup.sh` menawarkan langkah ini di akhir. Di
 server yang sudah berjalan tidak perlu mengulang `setup.sh`:
@@ -173,14 +184,33 @@ sudo /root/vps-init-helper/scripts/restore.sh /root/<nama-archive>.tar.gz.gpg
 ```
 
 File tambahan (`.env` dan sejenisnya) ada di folder `extra-files/` di dalam
-archive dan tidak dipulihkan otomatis oleh `restore.sh`. Aset MinIO dipulihkan
-dengan `rclone copy gdrive:.../assets/current/<bucket> <remote-minio>:<bucket>`.
+archive dan tidak dipulihkan otomatis oleh `restore.sh`.
+
+**Restore aset MinIO terenkripsi.** Isi dan nama file di `assets-enc/` hanya bisa
+dibaca dengan passphrase backup. Remote pembuka dibuat lewat environment, jadi
+passphrase tidak tersimpan di disk:
+
+```
+read -rsp "Passphrase backup: " P; echo
+export RCLONE_CONFIG_DEC_TYPE=crypt
+export RCLONE_CONFIG_DEC_REMOTE=gdrive:vps-backups/<host>/assets-enc
+export RCLONE_CONFIG_DEC_PASSWORD="$(printf '%s' "$P" | rclone obscure -)"; unset P
+rclone ls dec:current                                # daftar file asli
+rclone copy dec:current/<bucket> <remote-minio>:<bucket>
+```
+
+Aset yang tidak dienkripsi dipulihkan langsung dengan
+`rclone copy gdrive:.../assets/current/<bucket> <remote-minio>:<bucket>`.
 
 **Penting:**
 
-- Passphrase tersimpan di `/root/vps-init-helper/backup-passphrase` agar cron
-  bisa berjalan tanpa ditanya. **Simpan juga di password manager.** Kalau server
-  rusak, file itu ikut hilang dan backup di Drive tidak bisa dibuka.
+- Satu passphrase membuka archive database **dan** aset MinIO terenkripsi. Passphrase
+  tersimpan di `/root/vps-init-helper/backup-passphrase` agar cron bisa berjalan tanpa
+  ditanya. **Simpan juga di password manager, sebaiknya oleh lebih dari satu orang.**
+  Kalau server rusak, file itu ikut hilang dan backup di Drive tidak bisa dibuka.
+- Mengaktifkan enkripsi pada server yang sudah sinkron tanpa enkripsi membuat salinan
+  baru di `assets-enc/`. Folder `assets/` lama tidak dihapus otomatis, hapus manual
+  setelah salinan terenkripsi lengkap.
 - Kalau backup gagal, notifikasi dikirim ke Telegram. Isi juga URL
   [healthchecks.io](https://healthchecks.io) di wizard: kalau cron berhenti
   total (misalnya lupa dipasang setelah pindah server), healthchecks.io yang
