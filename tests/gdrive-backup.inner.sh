@@ -103,6 +103,20 @@ rclone deletefile src:kbp-assets/img/b.jpg; sleep 1
 "$SCRIPT" assets > /tmp/assets2.log 2>&1
 check "file terhapus di MinIO hilang dari current/" test ! -e $DRIVE/assets/current/kbp-assets/img/b.jpg
 check "file terhapus disimpan di deleted/" test -n "$(find $DRIVE/assets/deleted -name b.jpg)"
+TERBARU="$(ls $DRIVE/assets/deleted | tail -1)"
+mkdir -p $DRIVE/assets/deleted/20200101-000000/kbp-assets $DRIVE/assets/deleted/catatan-user
+echo lama > $DRIVE/assets/deleted/20200101-000000/kbp-assets/lama.jpg
+echo simpan > $DRIVE/assets/deleted/catatan-user/x.txt
+"$SCRIPT" assets > /tmp/assets3.log 2>&1
+check "deleted/ lebih tua dari 30 hari dihapus" test ! -e $DRIVE/assets/deleted/20200101-000000
+check "deleted/ terbaru tetap ada" test -n "$TERBARU" -a -e "$DRIVE/assets/deleted/$TERBARU"
+check "folder lain di deleted/ tidak disentuh" test -e $DRIVE/assets/deleted/catatan-user/x.txt
+VIH_NOW="+40 days" "$SCRIPT" assets > /tmp/assets4.log 2>&1
+check "deleted/ dihapus setelah lewat 30 hari" test ! -e "$DRIVE/assets/deleted/$TERBARU"
+write_conf "KEEP_DELETED_DAYS=0"; mkdir -p $DRIVE/assets/deleted/20200101-000000
+VIH_NOW="+40 days" "$SCRIPT" assets > /tmp/assets5.log 2>&1
+check "KEEP_DELETED_DAYS=0 menyimpan selamanya" test -e $DRIVE/assets/deleted/20200101-000000
+write_conf ""
 check "secret MinIO tidak tertulis di rclone.conf" bash -c "! grep -qF '$TEST_MINIO_SECRET' /root/.config/rclone/rclone.conf"
 
 echo "== 7. Wizard setup (input dari stdin)"
@@ -129,11 +143,13 @@ check "run sukses dengan PG_PORT=5433" test $? -eq 0
 mkdir -p /tmp/x8 && decrypt "$(ls -t $DRIVE/daily/vps-backup-*.tar.gz.gpg | head -n1)" /tmp/x8
 check "dump dari port 5433 berisi data" grep -q "baris-uji-123" /tmp/x8/postgres-all-databases.sql
 rm -f "$CONF"
-# remote baru? n | nama | folder | PG y | port | extra | aset y | endpoint | key | secret | bucket | jadwal | enkripsi y | telegram n | healthcheck | notif n | jam | uji coba n
-printf 'n\nfake\n/srv/drive/wiz8\ny\n5433\n\ny\n%s\n%s\n%s\nkbp-assets\ndaily\ny\nn\n\nn\n02:30\nn\n' \
+# remote baru? n | nama | folder | PG y | port | extra | aset y | endpoint | key | secret | bucket | jadwal | enkripsi y | simpan 14 hari | telegram n | healthcheck | notif n | jam | uji coba n
+printf 'n\nfake\n/srv/drive/wiz8\ny\n5433\n\ny\n%s\n%s\n%s\nkbp-assets\ndaily\ny\n14\nn\n\nn\n02:30\nn\n' \
   "http://$MINIO_HOST:9000" "$TEST_MINIO_USER" "$TEST_MINIO_SECRET" | "$SCRIPT" setup > /tmp/setup8.log 2>&1
 check "wizard menyimpan PG_PORT=5433" grep -q '^PG_PORT=5433$' "$CONF"
 check "wizard menyimpan ASSETS_ENCRYPT=yes" grep -q '^ASSETS_ENCRYPT=yes$' "$CONF"
+check "wizard menyimpan KEEP_DELETED_DAYS=14" grep -q '^KEEP_DELETED_DAYS=14$' "$CONF"
+check "wizard menampilkan zona waktu server" grep -q 'Zona waktu server' /tmp/setup8.log
 check "cron aset harian 03:30" grep -q '^30 3 \* \* \* root .* assets ' /etc/cron.d/vps-init-helper-gdrive-backup
 
 echo "== 9. Aset MinIO terenkripsi"
@@ -151,6 +167,8 @@ dekripsi() { # $1 = passphrase
 check "passphrase benar membuka aset" test "$(dekripsi "$TEST_PASSPHRASE")" = "gambar1"
 check "passphrase salah tidak bisa membuka" test "$(dekripsi "salah-$TEST_PASSPHRASE")" != "gambar1"
 check "passphrase tidak tertulis di rclone.conf" bash -c "! grep -qF '$TEST_PASSPHRASE' /root/.config/rclone/rclone.conf"
+VIH_NOW="+40 days" "$SCRIPT" assets > /tmp/enc3.log 2>&1
+check "pembersihan deleted/ berjalan di aset terenkripsi" bash -c "grep -q 'deleted/ yang lebih tua' /tmp/enc3.log && ! grep -q GAGAL /tmp/enc3.log"
 check "status membaca aset terenkripsi" bash -c "'$SCRIPT' status | grep -q terenkripsi"
 chmod 644 /root/vps-init-helper/backup-passphrase
 "$SCRIPT" assets > /tmp/enc2.log 2>&1; code=$?

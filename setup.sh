@@ -1526,6 +1526,9 @@ ASSETS_REMOTE=""
 # yes = berkas MinIO dienkripsi rclone crypt memakai passphrase backup. Kosong (config
 # lama) dianggap no, supaya sinkron yang sudah berjalan tidak tiba-tiba upload ulang.
 ASSETS_ENCRYPT=""
+# Berkas yang dihapus/diganti di MinIO disimpan di deleted/<tanggal>/ selama sekian hari.
+# 0 = simpan selamanya.
+KEEP_DELETED_DAYS=30
 HEALTHCHECK_URL=""
 NOTIFY_ON_SUCCESS="no"
 DAILY_TIME="02:30"
@@ -1537,7 +1540,7 @@ CONFIG_KEYS=(
   BACKUP_MONGO MONGO_USER MONGO_AUTH_DB MONGO_CONFIG_FILE
   BACKUP_NGINX EXTRA_PATHS
   ASSETS_ENABLED ASSETS_SCHEDULE ASSETS_DAY MINIO_ENDPOINT MINIO_ACCESS_KEY
-  MINIO_SECRET_KEY MINIO_BUCKETS ASSETS_REMOTE ASSETS_ENCRYPT
+  MINIO_SECRET_KEY MINIO_BUCKETS ASSETS_REMOTE ASSETS_ENCRYPT KEEP_DELETED_DAYS
   HEALTHCHECK_URL NOTIFY_ON_SUCCESS DAILY_TIME
 )
 
@@ -1586,7 +1589,7 @@ validate_config() {
     *) fail "RCLONE_REMOTE harus berformat nama-remote:folder (contoh gdrive:vps-backups/web)." ;;
   esac
   local key
-  for key in LOCAL_KEEP KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS ASSETS_DAY PG_PORT; do
+  for key in LOCAL_KEEP KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS ASSETS_DAY PG_PORT KEEP_DELETED_DAYS; do
     [[ "${!key}" =~ ^[0-9]+$ ]] || fail "$key harus angka (sekarang '${!key}')."
   done
 }
@@ -1875,8 +1878,27 @@ export_crypt_remote() {
   export "${prefix}_PASSWORD=$obscured"
 }
 
+# Umur dihitung dari nama folder deleted/<tanggal-sinkron>/, bukan dari tanggal file:
+# file lama yang baru dihapus hari ini tetap disimpan KEEP_DELETED_DAYS hari penuh.
+prune_deleted_assets() {
+  local dest="$1" cutoff dir
+  [ "$KEEP_DELETED_DAYS" -gt 0 ] || return 0
+  cutoff="$(date -d "${VIH_NOW:-now} -${KEEP_DELETED_DAYS} days" +%Y%m%d-%H%M%S)"
+  step "Menghapus berkas di deleted/ yang lebih tua dari $KEEP_DELETED_DAYS hari"
+  local dirs
+  # Folder deleted/ belum ada sampai ada berkas yang pertama kali dihapus/diganti.
+  dirs="$(rc lsf --dirs-only "$(remote_join "$dest" deleted)" 2>/dev/null)" || return 0
+  for dir in $dirs; do
+    dir="${dir%/}"
+    [[ "$dir" =~ ^[0-9]{8}-[0-9]{6}$ ]] || continue
+    if [[ "$dir" < "$cutoff" ]]; then
+      rc purge "$(remote_join "$dest" "deleted/$dir")"
+    fi
+  done
+}
+
 # sync + --backup-dir: file yang dihapus/diubah di MinIO tidak hilang dari
-# backup, tetapi dipindah ke folder deleted/<tanggal>.
+# backup, tetapi dipindah ke folder deleted/<tanggal> (lihat KEEP_DELETED_DAYS).
 cmd_assets() {
   require_root assets
   load_config
@@ -1898,6 +1920,7 @@ cmd_assets() {
     rc sync "$MINIO_REMOTE:$bucket" "$(remote_join "$dest" "current/$bucket")" \
       --backup-dir "$(remote_join "$dest" "deleted/$TIMESTAMP/$bucket")"
   done
+  prune_deleted_assets "$dest"
   CURRENT_STEP=""
   log "Sinkron aset selesai."
   if [ "$NOTIFY_ON_SUCCESS" = "yes" ]; then
@@ -2197,6 +2220,8 @@ setup_assets() {
     ASSETS_ENCRYPT="no"
     log "PERINGATAN: berkas MinIO tersimpan TANPA enkripsi di $(assets_base)."
   fi
+  ask KEEP_DELETED_DAYS "Simpan berkas yang dihapus/diganti di MinIO berapa hari (0 = selamanya)" "$KEEP_DELETED_DAYS"
+  [[ "$KEEP_DELETED_DAYS" =~ ^[0-9]+$ ]] || fail "Jumlah hari harus angka."
   export_minio_remote
   rc lsd "$MINIO_REMOTE:" > /dev/null || fail "Tidak bisa terhubung ke MinIO $MINIO_ENDPOINT dengan access key tersebut."
   log "Koneksi MinIO OK."
@@ -2235,6 +2260,8 @@ setup_notifications() {
 setup_schedule() {
   echo
   echo "== Langkah 6/6: Jadwal =="
+  echo "Zona waktu server: $(timedatectl show -p Timezone --value 2>/dev/null || date +%Z) (UTC$(date +%z)), jam server sekarang $(date +%H:%M)."
+  echo "Cron memakai jam server. Pilih jam sepi pengguna menurut zona itu; sinkron MinIO berjalan 1 jam setelahnya."
   ask DAILY_TIME "Jam backup harian (HH:MM, zona waktu server)" "$DAILY_TIME"
   [[ "$DAILY_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || fail "Format jam harus HH:MM, contoh 02:30."
 }
@@ -2296,8 +2323,8 @@ print_setup_summary() {
   echo "  Simpan       : harian $KEEP_DAILY_DAYS hari, mingguan $KEEP_WEEKLY_DAYS hari, bulanan $KEEP_MONTHLY_DAYS hari"
   echo "  Database     : PostgreSQL=$BACKUP_POSTGRES MySQL=$BACKUP_MYSQL MongoDB=$BACKUP_MONGO"
   echo "  File tambahan: ${EXTRA_PATHS:-(tidak ada)}"
-  echo "  Aset MinIO   : $ASSETS_ENABLED${MINIO_BUCKETS:+ ($MINIO_BUCKETS, $ASSETS_SCHEDULE$(assets_encrypted && echo ', terenkripsi'))}"
-  echo "  Jadwal       : setiap hari jam $DAILY_TIME (cron: $CRON_FILE)"
+  echo "  Aset MinIO   : $ASSETS_ENABLED${MINIO_BUCKETS:+ ($MINIO_BUCKETS, $ASSETS_SCHEDULE$(assets_encrypted && echo ', terenkripsi'), berkas terhapus disimpan ${KEEP_DELETED_DAYS} hari)}"
+  echo "  Jadwal       : setiap hari jam $DAILY_TIME waktu server, $(date +%Z) (cron: $CRON_FILE)"
   echo "  Config       : $CONF_FILE"
   echo "  Log          : $LOG_DIR/gdrive-backup.log"
 }
