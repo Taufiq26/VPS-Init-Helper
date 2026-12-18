@@ -90,6 +90,11 @@ LATEST="$(ls -t $DRIVE/daily/vps-backup-*.tar.gz.gpg | head -n1)"
 printf '%s\n' "$TEST_PASSPHRASE" | /root/restore.sh "$LATEST" > /tmp/restore.log 2>&1
 check "restore.sh sukses" test $? -eq 0
 check "data PostgreSQL kembali" test "$(runuser -u postgres -- psql -Atd appdb -c 'select v from t')" = "baris-uji-123"
+runuser -u postgres -- psql -qd appdb -c "INSERT INTO t VALUES ('data-baru-setelah-restore');"
+printf '%s\n' "$TEST_PASSPHRASE" | /root/restore.sh "$LATEST" > /tmp/restore2.log 2>&1; code=$?
+check "restore ditolak kalau database sudah ada" bash -c "test $code -ne 0 && grep -q 'sudah ada' /tmp/restore2.log && grep -q appdb /tmp/restore2.log"
+check "database yang sudah ada tidak disentuh" test "$(runuser -u postgres -- psql -Atd appdb -c 'select count(*) from t')" = "2"
+runuser -u postgres -- psql -qd appdb -c "DELETE FROM t WHERE v = 'data-baru-setelah-restore';"
 
 echo "== 6. Sinkron aset MinIO"
 export RCLONE_CONFIG_SRC_TYPE=s3 RCLONE_CONFIG_SRC_PROVIDER=Minio RCLONE_CONFIG_SRC_ENDPOINT="http://$MINIO_HOST:9000" \
@@ -142,6 +147,9 @@ write_conf "PG_PORT=5433"; sleep 1
 check "run sukses dengan PG_PORT=5433" test $? -eq 0
 mkdir -p /tmp/x8 && decrypt "$(ls -t $DRIVE/daily/vps-backup-*.tar.gz.gpg | head -n1)" /tmp/x8
 check "dump dari port 5433 berisi data" grep -q "baris-uji-123" /tmp/x8/postgres-all-databases.sql
+runuser -u postgres -- psql -p 5433 -qc "DROP DATABASE appdb;"
+printf '%s\n' "$TEST_PASSPHRASE" | /root/restore.sh "$(ls -t $DRIVE/daily/vps-backup-*.tar.gz.gpg | head -n1)" > /tmp/restore8.log 2>&1
+check "restore.sh memakai PG_PORT dari config" bash -c "grep -q 'port 5433' /tmp/restore8.log && test \"\$(runuser -u postgres -- psql -p 5433 -Atd appdb -c 'select v from t')\" = baris-uji-123"
 rm -f "$CONF"
 # remote baru? n | nama | folder | PG y | port | extra | aset y | endpoint | key | secret | bucket | jadwal | enkripsi y | simpan 14 hari | telegram n | healthcheck | notif n | jam | uji coba n
 printf 'n\nfake\n/srv/drive/wiz8\ny\n5433\n\ny\n%s\n%s\n%s\nkbp-assets\ndaily\ny\n14\nn\n\nn\n02:30\nn\n' \
