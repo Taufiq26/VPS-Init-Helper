@@ -108,14 +108,54 @@ check "secret MinIO tidak tertulis di rclone.conf" bash -c "! grep -qF '$TEST_MI
 echo "== 7. Wizard setup (input dari stdin)"
 rm -f "$CONF"
 mkdir -p /etc/cron.d /etc/logrotate.d
-# remote baru? n | nama | folder | passphrase lama dipakai | PG y | extra | aset n | telegram n | healthcheck | notif sukses n | jam | uji coba y
-printf 'n\nfake\n/srv/drive/wiz\ny\n\nn\nn\n\nn\n03:15\ny\n' | "$SCRIPT" setup > /tmp/setup.log 2>&1
+# remote baru? n | nama | folder | passphrase lama dipakai | PG y | port | extra | aset n | telegram n | healthcheck | notif sukses n | jam | uji coba y
+printf 'n\nfake\n/srv/drive/wiz\ny\n\n\nn\nn\n\nn\n03:15\ny\n' | "$SCRIPT" setup > /tmp/setup.log 2>&1
 check "setup sukses" test $? -eq 0
 check "config dibuat chmod 600" test "$(stat -c %a $CONF)" = 600
 check "cron harian 03:15" grep -q '^15 3 \* \* \* root /root/vps-init-helper/scripts/gdrive-backup.sh run' /etc/cron.d/vps-init-helper-gdrive-backup
 check "tidak ada cron aset saat aset nonaktif" bash -c '! grep -q " assets " /etc/cron.d/vps-init-helper-gdrive-backup'
 check "uji coba wizard meng-upload archive" test -n "$(ls /srv/drive/wiz/daily/ 2>/dev/null)"
 check "config bisa dibaca ulang oleh run" "$SCRIPT" status
+
+echo "== 8. PostgreSQL di port lain & sinkron aset harian"
+PG_CONF="$(ls /etc/postgresql/*/main/postgresql.conf)"
+sed -i 's/^port = .*/port = 5433/' "$PG_CONF" && service postgresql restart >/dev/null
+write_conf ""
+"$SCRIPT" run > /tmp/port1.log 2>&1; code=$?
+check "gagal jelas kalau port salah" test "$code" -ne 0
+write_conf "PG_PORT=5433"; sleep 1
+"$SCRIPT" run > /tmp/port2.log 2>&1
+check "run sukses dengan PG_PORT=5433" test $? -eq 0
+mkdir -p /tmp/x8 && decrypt "$(ls -t $DRIVE/daily/vps-backup-*.tar.gz.gpg | head -n1)" /tmp/x8
+check "dump dari port 5433 berisi data" grep -q "baris-uji-123" /tmp/x8/postgres-all-databases.sql
+rm -f "$CONF"
+# remote baru? n | nama | folder | PG y | port | extra | aset y | endpoint | key | secret | bucket | jadwal | enkripsi y | telegram n | healthcheck | notif n | jam | uji coba n
+printf 'n\nfake\n/srv/drive/wiz8\ny\n5433\n\ny\n%s\n%s\n%s\nkbp-assets\ndaily\ny\nn\n\nn\n02:30\nn\n' \
+  "http://$MINIO_HOST:9000" "$TEST_MINIO_USER" "$TEST_MINIO_SECRET" | "$SCRIPT" setup > /tmp/setup8.log 2>&1
+check "wizard menyimpan PG_PORT=5433" grep -q '^PG_PORT=5433$' "$CONF"
+check "wizard menyimpan ASSETS_ENCRYPT=yes" grep -q '^ASSETS_ENCRYPT=yes$' "$CONF"
+check "cron aset harian 03:30" grep -q '^30 3 \* \* \* root .* assets ' /etc/cron.d/vps-init-helper-gdrive-backup
+
+echo "== 9. Aset MinIO terenkripsi"
+write_conf "ASSETS_ENCRYPT=yes"
+"$SCRIPT" assets > /tmp/enc1.log 2>&1
+check "assets terenkripsi sukses" test $? -eq 0
+ENC=$DRIVE/assets-enc
+check "aset terenkripsi masuk ke assets-enc/" test -n "$(find $ENC -type f 2>/dev/null)"
+check "nama file asli tidak terlihat" test -z "$(find $ENC \( -name a.jpg -o -name kbp-assets -o -name img \) 2>/dev/null)"
+check "isi file asli tidak terlihat" bash -c "! grep -rq gambar1 $ENC"
+dekripsi() { # $1 = passphrase
+  RCLONE_CONFIG_DEC_TYPE=crypt RCLONE_CONFIG_DEC_REMOTE="fake:$ENC" \
+  RCLONE_CONFIG_DEC_PASSWORD="$(printf '%s' "$1" | rclone obscure -)" rclone cat dec:current/kbp-assets/img/a.jpg 2>/dev/null
+}
+check "passphrase benar membuka aset" test "$(dekripsi "$TEST_PASSPHRASE")" = "gambar1"
+check "passphrase salah tidak bisa membuka" test "$(dekripsi "salah-$TEST_PASSPHRASE")" != "gambar1"
+check "passphrase tidak tertulis di rclone.conf" bash -c "! grep -qF '$TEST_PASSPHRASE' /root/.config/rclone/rclone.conf"
+check "status membaca aset terenkripsi" bash -c "'$SCRIPT' status | grep -q terenkripsi"
+chmod 644 /root/vps-init-helper/backup-passphrase
+"$SCRIPT" assets > /tmp/enc2.log 2>&1; code=$?
+chmod 600 /root/vps-init-helper/backup-passphrase
+check "menolak passphrase yang bisa dibaca user lain" test "$code" -ne 0
 
 echo
 echo "Hasil: $PASS lulus, $FAILED gagal"

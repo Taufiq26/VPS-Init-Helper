@@ -1472,7 +1472,7 @@ write_gdrive_backup_script() {
 # Usage:
 #   sudo ./gdrive-backup.sh setup    wizard: rclone + Google Drive, config, cron, uji coba
 #   sudo ./gdrive-backup.sh run      backup database & config sekarang (dipakai cron harian)
-#   sudo ./gdrive-backup.sh assets   sinkron bucket MinIO ke remote (dipakai cron)
+#   sudo ./gdrive-backup.sh assets   sinkron bucket MinIO ke remote (dipakai cron), bisa terenkripsi
 #   sudo ./gdrive-backup.sh status   tampilkan backup terbaru di remote
 #
 # Bisa dipakai di server yang di-setup dengan setup.sh maupun server lain:
@@ -1492,6 +1492,7 @@ LOGROTATE_FILE="${VIH_LOGROTATE_FILE:-/etc/logrotate.d/vps-init-helper-gdrive-ba
 LOCK_FILE="${VIH_LOCK_FILE:-/run/vps-init-helper-gdrive-backup.lock}"
 ARCHIVE_PREFIX="vps-backup"
 MINIO_REMOTE="vihminio"
+CRYPT_REMOTE="vihcrypt"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 HOST="$(hostname -s 2>/dev/null || hostname)"
 
@@ -1505,6 +1506,7 @@ KEEP_WEEKLY_DAYS=35
 KEEP_MONTHLY_DAYS=180
 BACKUP_POSTGRES="no"
 PG_BIN_DIR=""
+PG_PORT=5432
 BACKUP_MYSQL="no"
 MYSQL_DEFAULTS_FILE=""
 BACKUP_MONGO="no"
@@ -1521,6 +1523,9 @@ MINIO_ACCESS_KEY=""
 MINIO_SECRET_KEY=""
 MINIO_BUCKETS=""
 ASSETS_REMOTE=""
+# yes = berkas MinIO dienkripsi rclone crypt memakai passphrase backup. Kosong (config
+# lama) dianggap no, supaya sinkron yang sudah berjalan tidak tiba-tiba upload ulang.
+ASSETS_ENCRYPT=""
 HEALTHCHECK_URL=""
 NOTIFY_ON_SUCCESS="no"
 DAILY_TIME="02:30"
@@ -1528,11 +1533,11 @@ DAILY_TIME="02:30"
 CONFIG_KEYS=(
   RCLONE_REMOTE PASSPHRASE_FILE LOCAL_DIR LOCAL_KEEP
   KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS
-  BACKUP_POSTGRES PG_BIN_DIR BACKUP_MYSQL MYSQL_DEFAULTS_FILE
+  BACKUP_POSTGRES PG_BIN_DIR PG_PORT BACKUP_MYSQL MYSQL_DEFAULTS_FILE
   BACKUP_MONGO MONGO_USER MONGO_AUTH_DB MONGO_CONFIG_FILE
   BACKUP_NGINX EXTRA_PATHS
   ASSETS_ENABLED ASSETS_SCHEDULE ASSETS_DAY MINIO_ENDPOINT MINIO_ACCESS_KEY
-  MINIO_SECRET_KEY MINIO_BUCKETS ASSETS_REMOTE
+  MINIO_SECRET_KEY MINIO_BUCKETS ASSETS_REMOTE ASSETS_ENCRYPT
   HEALTHCHECK_URL NOTIFY_ON_SUCCESS DAILY_TIME
 )
 
@@ -1581,7 +1586,7 @@ validate_config() {
     *) fail "RCLONE_REMOTE harus berformat nama-remote:folder (contoh gdrive:vps-backups/web)." ;;
   esac
   local key
-  for key in LOCAL_KEEP KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS ASSETS_DAY; do
+  for key in LOCAL_KEEP KEEP_DAILY_DAYS KEEP_WEEKLY_DAYS KEEP_MONTHLY_DAYS ASSETS_DAY PG_PORT; do
     [[ "${!key}" =~ ^[0-9]+$ ]] || fail "$key harus angka (sekarang '${!key}')."
   done
 }
@@ -1648,8 +1653,8 @@ dump_postgres() {
     bin="$PG_BIN_DIR/pg_dumpall"
   fi
   command -v "$bin" >/dev/null 2>&1 || fail "pg_dumpall tidak ditemukan ($bin). Isi PG_BIN_DIR di $CONF_FILE."
-  step "Dump PostgreSQL"
-  (cd / && runuser -u postgres -- "$bin") > "$WORKDIR/postgres-all-databases.sql"
+  step "Dump PostgreSQL (port $PG_PORT)"
+  (cd / && runuser -u postgres -- "$bin" -p "$PG_PORT") > "$WORKDIR/postgres-all-databases.sql"
   [ -s "$WORKDIR/postgres-all-databases.sql" ] || fail "Hasil dump PostgreSQL kosong."
 }
 
@@ -1827,8 +1832,47 @@ export_minio_remote() {
   export "${prefix}_SECRET_ACCESS_KEY=$MINIO_SECRET_KEY"
 }
 
+assets_encrypted() {
+  [ "$ASSETS_ENCRYPT" = "yes" ]
+}
+
+# Folder asli di remote. Versi terenkripsi dipisah supaya tidak bercampur dengan
+# salinan lama yang belum terenkripsi.
+assets_base() {
+  if assets_encrypted; then
+    echo "${ASSETS_REMOTE:-$RCLONE_REMOTE/assets-enc}"
+  else
+    echo "${ASSETS_REMOTE:-$RCLONE_REMOTE/assets}"
+  fi
+}
+
 assets_destination() {
-  echo "${ASSETS_REMOTE:-$RCLONE_REMOTE/assets}"
+  if assets_encrypted; then
+    echo "$CRYPT_REMOTE:"
+  else
+    assets_base
+  fi
+}
+
+# usage: remote_join REMOTE PATH  ("x:" + "a" -> "x:a", "x:dir" + "a" -> "x:dir/a")
+remote_join() {
+  case "$1" in
+    *:) echo "$1$2" ;;
+    *) echo "$1/$2" ;;
+  esac
+}
+
+# Remote crypt juga lewat environment variable: passphrase tidak pernah ditulis ke
+# rclone.conf. Isi dan nama file di remote terenkripsi; untuk membukanya cukup
+# passphrase yang sama (lihat README, "Restore aset MinIO terenkripsi").
+export_crypt_remote() {
+  local prefix="RCLONE_CONFIG_${CRYPT_REMOTE^^}" obscured
+  [ -s "$PASSPHRASE_FILE" ] || fail "File passphrase $PASSPHRASE_FILE tidak ada atau kosong."
+  assert_private_file "$PASSPHRASE_FILE"
+  obscured="$(rclone obscure - < "$PASSPHRASE_FILE")"
+  export "${prefix}_TYPE=crypt"
+  export "${prefix}_REMOTE=$(assets_base)"
+  export "${prefix}_PASSWORD=$obscured"
 }
 
 # sync + --backup-dir: file yang dihapus/diubah di MinIO tidak hilang dari
@@ -1846,12 +1890,13 @@ cmd_assets() {
   require_commands rclone
   [ -n "$MINIO_BUCKETS" ] || fail "MINIO_BUCKETS kosong di $CONF_FILE."
   export_minio_remote
+  if assets_encrypted; then export_crypt_remote; fi
   local dest bucket
   dest="$(assets_destination)"
   for bucket in $MINIO_BUCKETS; do
-    step "Sinkron bucket $bucket ke $dest/current/$bucket"
-    rc sync "$MINIO_REMOTE:$bucket" "$dest/current/$bucket" \
-      --backup-dir "$dest/deleted/$TIMESTAMP/$bucket"
+    step "Sinkron bucket $bucket ke $(assets_base)/current/$bucket$(assets_encrypted && echo ' (terenkripsi)')"
+    rc sync "$MINIO_REMOTE:$bucket" "$(remote_join "$dest" "current/$bucket")" \
+      --backup-dir "$(remote_join "$dest" "deleted/$TIMESTAMP/$bucket")"
   done
   CURRENT_STEP=""
   log "Sinkron aset selesai."
@@ -1873,8 +1918,9 @@ cmd_status() {
     rc lsl "$RCLONE_REMOTE/$dir" 2>/dev/null | sort -k2,3 | tail -n 3 || echo "   (belum ada)"
   done
   if [ "$ASSETS_ENABLED" = "yes" ]; then
-    echo "== Aset: $(assets_destination)/current"
-    rc size "$(assets_destination)/current" 2>/dev/null || echo "   (belum ada)"
+    if assets_encrypted; then export_crypt_remote; fi
+    echo "== Aset: $(assets_base)/current$(assets_encrypted && echo ' (terenkripsi)')"
+    rc size "$(remote_join "$(assets_destination)" current)" 2>/dev/null || echo "   (belum ada)"
   fi
   echo "== Log terakhir"
   tail -n 5 "$LOG_DIR/gdrive-backup.log" 2>/dev/null || echo "   (belum ada log)"
@@ -2059,6 +2105,8 @@ setup_postgres_choice() {
   fi
   BACKUP_POSTGRES="yes"
   PG_BIN_DIR="${PG_BIN_DIR:-$detected_dir}"
+  ask PG_PORT "Port PostgreSQL di server ini (bukan port tunnel)" "$PG_PORT"
+  [[ "$PG_PORT" =~ ^[0-9]+$ ]] || fail "Port PostgreSQL harus angka."
   if [ -n "$PG_BIN_DIR" ]; then
     log "Memakai pg_dumpall dari $PG_BIN_DIR (versinya harus >= versi server PostgreSQL)."
   fi
@@ -2133,13 +2181,21 @@ setup_assets() {
   ask_secret secret "Secret key MinIO${MINIO_SECRET_KEY:+ (Enter = pakai yang lama)}"
   MINIO_SECRET_KEY="${secret:-$MINIO_SECRET_KEY}"
   ask MINIO_BUCKETS "Nama bucket (pisahkan spasi)" "$MINIO_BUCKETS"
-  ask schedule "Jadwal sinkron: weekly (Minggu) atau monthly" "$ASSETS_SCHEDULE"
+  ask schedule "Jadwal sinkron: daily, weekly (Minggu), atau monthly" "$ASSETS_SCHEDULE"
   case "$schedule" in
-    weekly|monthly) ASSETS_SCHEDULE="$schedule" ;;
-    *) fail "Jadwal harus weekly atau monthly." ;;
+    daily|weekly|monthly) ASSETS_SCHEDULE="$schedule" ;;
+    *) fail "Jadwal harus daily, weekly, atau monthly." ;;
   esac
   if [ "$ASSETS_SCHEDULE" = "monthly" ]; then
     ask ASSETS_DAY "Tanggal sinkron tiap bulan (1-28)" "$ASSETS_DAY"
+  fi
+  local encrypt_default="y"
+  if [ "$ASSETS_ENCRYPT" = "no" ]; then encrypt_default="n"; fi
+  if ask_yn "Enkripsi berkas MinIO dengan passphrase backup (disarankan)?" "$encrypt_default"; then
+    ASSETS_ENCRYPT="yes"
+  else
+    ASSETS_ENCRYPT="no"
+    log "PERINGATAN: berkas MinIO tersimpan TANPA enkripsi di $(assets_base)."
   fi
   export_minio_remote
   rc lsd "$MINIO_REMOTE:" > /dev/null || fail "Tidak bisa terhubung ke MinIO $MINIO_ENDPOINT dengan access key tersebut."
@@ -2205,6 +2261,8 @@ write_cron() {
   assets_when="$minute $assets_hour $ASSETS_DAY * *"
   if [ "$ASSETS_SCHEDULE" = "weekly" ]; then
     assets_when="$minute $assets_hour * * 0"
+  elif [ "$ASSETS_SCHEDULE" = "daily" ]; then
+    assets_when="$minute $assets_hour * * *"
   fi
   {
     echo "# vps-init-helper — auto backup ke Google Drive. Ubah lewat: sudo $INSTALL_PATH setup"
@@ -2238,7 +2296,7 @@ print_setup_summary() {
   echo "  Simpan       : harian $KEEP_DAILY_DAYS hari, mingguan $KEEP_WEEKLY_DAYS hari, bulanan $KEEP_MONTHLY_DAYS hari"
   echo "  Database     : PostgreSQL=$BACKUP_POSTGRES MySQL=$BACKUP_MYSQL MongoDB=$BACKUP_MONGO"
   echo "  File tambahan: ${EXTRA_PATHS:-(tidak ada)}"
-  echo "  Aset MinIO   : $ASSETS_ENABLED${MINIO_BUCKETS:+ ($MINIO_BUCKETS, $ASSETS_SCHEDULE)}"
+  echo "  Aset MinIO   : $ASSETS_ENABLED${MINIO_BUCKETS:+ ($MINIO_BUCKETS, $ASSETS_SCHEDULE$(assets_encrypted && echo ', terenkripsi'))}"
   echo "  Jadwal       : setiap hari jam $DAILY_TIME (cron: $CRON_FILE)"
   echo "  Config       : $CONF_FILE"
   echo "  Log          : $LOG_DIR/gdrive-backup.log"
