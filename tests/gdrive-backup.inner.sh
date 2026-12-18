@@ -175,6 +175,28 @@ chmod 644 /root/vps-init-helper/backup-passphrase
 chmod 600 /root/vps-init-helper/backup-passphrase
 check "menolak passphrase yang bisa dibaca user lain" test "$code" -ne 0
 
+echo "== 10. Hentikan & nyalakan lagi jadwal backup"
+CRON=/etc/cron.d/vps-init-helper-gdrive-backup
+write_conf "PG_PORT=5433"  # PostgreSQL tes dipindah ke 5433 di section 8
+"$SCRIPT" disable > /tmp/disable1.log 2>&1
+check "disable sukses" test $? -eq 0
+check "disable menghapus jadwal cron" test ! -e "$CRON"
+check "config tetap ada setelah disable" test -f "$CONF"
+check "status menampilkan jadwal NONAKTIF" bash -c "'$SCRIPT' status | grep -q 'Jadwal otomatis: NONAKTIF'"
+"$SCRIPT" disable > /tmp/disable2.log 2>&1
+check "disable dua kali tetap aman" test $? -eq 0
+"$SCRIPT" run > /tmp/disable-run.log 2>&1
+check "backup manual tetap bisa saat nonaktif" test $? -eq 0
+"$SCRIPT" enable > /tmp/enable1.log 2>&1
+check "enable sukses" test $? -eq 0
+check "enable memasang lagi cron harian" grep -q ' root /root/vps-init-helper/scripts/gdrive-backup.sh run ' "$CRON"
+check "enable memasang lagi cron aset" grep -q ' root .* assets ' "$CRON"
+check "status menampilkan jadwal aktif" bash -c "'$SCRIPT' status | grep -q 'Jadwal otomatis: aktif'"
+mv "$CONF" "$CONF.bak"; rm -f "$CRON"
+"$SCRIPT" enable > /tmp/enable2.log 2>&1; code=$?
+mv "$CONF.bak" "$CONF"
+check "enable tanpa config gagal dengan jelas" bash -c "test $code -ne 0 && grep -q 'belum ada' /tmp/enable2.log"
+
 echo
 echo "Hasil: $PASS lulus, $FAILED gagal"
 if [ "$FAILED" -ne 0 ]; then

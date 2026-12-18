@@ -1474,6 +1474,8 @@ write_gdrive_backup_script() {
 #   sudo ./gdrive-backup.sh run      backup database & config sekarang (dipakai cron harian)
 #   sudo ./gdrive-backup.sh assets   sinkron bucket MinIO ke remote (dipakai cron), bisa terenkripsi
 #   sudo ./gdrive-backup.sh status   tampilkan backup terbaru di remote
+#   sudo ./gdrive-backup.sh disable  hentikan jadwal otomatis (config & backup di remote tetap)
+#   sudo ./gdrive-backup.sh enable   nyalakan lagi jadwal otomatis dari config
 #
 # Bisa dipakai di server yang di-setup dengan setup.sh maupun server lain:
 # cukup copy file ini ke server lalu jalankan "setup", script memasang dirinya
@@ -1936,6 +1938,11 @@ cmd_status() {
   require_root status
   load_config
   local dir
+  if [ -f "$CRON_FILE" ]; then
+    echo "== Jadwal otomatis: aktif ($CRON_FILE)"
+  else
+    echo "== Jadwal otomatis: NONAKTIF (nyalakan lagi: sudo $INSTALL_PATH enable)"
+  fi
   for dir in daily weekly monthly; do
     echo "== $RCLONE_REMOTE/$dir (3 terbaru)"
     rc lsl "$RCLONE_REMOTE/$dir" 2>/dev/null | sort -k2,3 | tail -n 3 || echo "   (belum ada)"
@@ -1947,6 +1954,31 @@ cmd_status() {
   fi
   echo "== Log terakhir"
   tail -n 5 "$LOG_DIR/gdrive-backup.log" 2>/dev/null || echo "   (belum ada log)"
+}
+
+# ============================================================
+# disable / enable: hentikan atau nyalakan lagi jadwal otomatis
+# ============================================================
+
+# Hanya jadwal cron yang dihapus. Config, passphrase, remote rclone, dan
+# backup di remote tetap ada, jadi "enable" tidak perlu wizard ulang.
+cmd_disable() {
+  require_root disable
+  if [ ! -f "$CRON_FILE" ]; then
+    log "Jadwal otomatis sudah nonaktif."
+    return 0
+  fi
+  rm -f "$CRON_FILE"
+  log "Jadwal otomatis dihentikan. Backup manual tetap bisa: sudo $INSTALL_PATH run"
+  log "Backup lama di remote tidak dihapus otomatis selama nonaktif."
+  log "Nyalakan lagi: sudo $INSTALL_PATH enable"
+}
+
+cmd_enable() {
+  require_root enable
+  load_config
+  write_cron
+  log "Jadwal otomatis aktif: backup harian jam $DAILY_TIME waktu server ($(date +%Z))."
 }
 
 # ============================================================
@@ -2361,7 +2393,7 @@ cmd_setup() {
 }
 
 usage() {
-  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 main() {
@@ -2370,6 +2402,8 @@ main() {
     run)    cmd_run ;;
     assets) cmd_assets ;;
     status) cmd_status ;;
+    disable) cmd_disable ;;
+    enable)  cmd_enable ;;
     *)      usage; exit 1 ;;
   esac
 }
