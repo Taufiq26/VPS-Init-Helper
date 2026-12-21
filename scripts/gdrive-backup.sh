@@ -560,11 +560,19 @@ pkg_install() {
 
 install_dependencies() {
   log "Memastikan gpg, curl, tar, unzip, flock tersedia..."
-  if command -v apt-get >/dev/null 2>&1; then
-    pkg_install gnupg curl tar unzip util-linux
-  else
-    pkg_install gnupg2 curl tar unzip util-linux
+  local gpg_pkg="gnupg2" missing=() cmd
+  command -v apt-get >/dev/null 2>&1 && gpg_pkg="gnupg"
+  command -v gpg >/dev/null 2>&1 || missing+=("$gpg_pkg")
+  for cmd in curl tar unzip; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  command -v flock >/dev/null 2>&1 || missing+=("util-linux")
+  if [ ${#missing[@]} -eq 0 ]; then
+    log "Semua sudah tersedia, tidak perlu install paket."
+    return 0
   fi
+  log "Menginstall: ${missing[*]}"
+  pkg_install "${missing[@]}"
 }
 
 install_rclone() {
@@ -935,6 +943,8 @@ usage() {
 }
 
 main() {
+  # Folder aktif pemanggil bisa sudah terhapus; tar dan runuser butuh cwd yang valid.
+  cd / || fail "Tidak bisa pindah ke /."
   case "${1:-}" in
     setup)  cmd_setup ;;
     run)    cmd_run ;;
